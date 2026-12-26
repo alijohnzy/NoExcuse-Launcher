@@ -23,6 +23,83 @@ impl Default for TrayBehavior {
 pub enum Language {
     En,
     Tr,
+    De,
+    Fr,
+    Es,
+    It,
+    Ru,
+    Ar,
+    Ja,
+    Zh,
+}
+
+impl Language {
+    pub const ALL: [Language; 10] = [
+        Language::Tr,
+        Language::En,
+        Language::De,
+        Language::Fr,
+        Language::Es,
+        Language::It,
+        Language::Ru,
+        Language::Ar,
+        Language::Ja,
+        Language::Zh,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::Tr => "TR",
+            Language::En => "EN",
+            Language::De => "DE",
+            Language::Fr => "FR",
+            Language::Es => "ES",
+            Language::It => "IT",
+            Language::Ru => "RU",
+            Language::Ar => "AR",
+            Language::Ja => "JA",
+            Language::Zh => "ZH",
+        }
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Language::Tr => "Türkçe",
+            Language::En => "English",
+            Language::De => "Deutsch",
+            Language::Fr => "Français",
+            Language::Es => "Español",
+            Language::It => "Italiano",
+            Language::Ru => "Русский",
+            Language::Ar => "العربية",
+            Language::Ja => "日本語",
+            Language::Zh => "简体中文",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&l| l == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn is_rtl(self) -> bool {
+        matches!(self, Language::Ar)
+    }
+
+    pub fn translate_code(self) -> &'static str {
+        match self {
+            Language::En => "en",
+            Language::Tr => "tr",
+            Language::De => "de",
+            Language::Fr => "fr",
+            Language::Es => "es",
+            Language::It => "it",
+            Language::Ru => "ru",
+            Language::Ar => "ar",
+            Language::Ja => "ja",
+            Language::Zh => "zh-CN",
+        }
+    }
 }
 
 impl Default for Language {

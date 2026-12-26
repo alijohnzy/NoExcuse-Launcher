@@ -9,13 +9,13 @@ use crate::icons;
 use crate::theme::{self, ResolvedTheme, ThemeSyncState, ACCENT_SWATCHES, THEME_PRESETS};
 use crate::tray::{self, TrayCommand};
 use crate::ui;
-use crate::widgets::{modal_layer, ripple};
+use crate::widgets::{modal_layer, ripple, text};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::mouse::Interaction;
 use iced::widget::{
     button, column, container, horizontal_space, image as iced_image, mouse_area, progress_bar,
-    row, scrollable, slider, stack, text, text_input, toggler, vertical_space, Column, Row,
+    row, scrollable, slider, stack, text_input, toggler, vertical_space, Column, Row,
 };
 use iced::{
     window, Alignment, Background, Border, Color, ContentFit, Element, Length, Subscription, Task,
@@ -26,6 +26,34 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+const SUPPORT_URL: &str = "https://buymeacoffee.com/umutcancil";
+const GITHUB_ISSUES_URL: &str = "https://github.com/versodv/noexcuse-launcher/issues/new";
+const GITHUB_RELEASES_URL: &str = "https://github.com/versodv/noexcuse-launcher/releases";
+
+#[cfg(windows)]
+fn open_external_url(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn open_external_url(url: &str) {
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
 
 fn search_input_id() -> text_input::Id {
     text_input::Id::new("library_search_input")
@@ -47,6 +75,32 @@ pub enum LibraryFilter {
     Updates,
     Favorites,
     Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySort {
+    Default,
+    NameAsc,
+    NameDesc,
+    InstalledFirst,
+}
+
+impl LibrarySort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::NameAsc,
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::InstalledFirst,
+            Self::InstalledFirst => Self::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickPreset {
+    Balanced,
+    LowLatency,
+    MaxSmooth,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +230,7 @@ pub enum Message {
     FilterChanged(LibraryFilter),
     ViewModeChanged(ViewMode),
     ToggleLanguage,
+    SelectLanguage(Language),
     SelectTheme(String),
     AccentHexChanged(String),
     PickAccentSwatch(String),
@@ -205,6 +260,13 @@ pub enum Message {
     CoverResolved(String, Option<PathBuf>, Option<PathBuf>),
     CheckUpdates,
     ReleasesFetched(Box<(ReleaseInfo, ReleaseInfo, ReleaseInfo)>),
+    ReleaseNotesTranslated {
+        comp: String,
+        tag: String,
+        lang_code: String,
+        text: Option<String>,
+    },
+    LanguageDebounceFired(u64),
     DownloadComponentPackage(String),
     RunUpdateAll,
     RunSelfUpdate,
@@ -281,6 +343,16 @@ pub enum Message {
     CreateSupportBundle(Option<String>),
     SupportBundleCreated(bool, Result<(PathBuf, u64), String>),
     OpenDataFolder,
+    OpenSupportUrl,
+    OpenGitHubIssues,
+    OpenGitHubReleases,
+    CycleSortMode,
+    PlatformFilterChanged(String),
+    RepairGameMods(String),
+    ApplyQuickPreset(QuickPreset),
+    SaveDrawerAsDefaults,
+    ApplyDrawerToAllInstalled,
+    AppliedToAllInstalled(Result<usize, String>),
     ExportProfile,
     ProfileExportPicked(Option<PathBuf>),
     ImportProfile,
@@ -295,6 +367,8 @@ pub struct LauncherApp {
     pub tab: NavTab,
     pub search_query: String,
     pub filter: LibraryFilter,
+    pub sort_mode: LibrarySort,
+    pub platform_filter: String,
     pub activity: ActivityState,
     pub main_window_id: Option<window::Id>,
     pub window_width: f32,
@@ -314,6 +388,8 @@ pub struct LauncherApp {
     pub rel_fg: ReleaseInfo,
     pub rel_sr: ReleaseInfo,
     pub rel_launcher: ReleaseInfo,
+    pub translated_notes: HashMap<(String, String, String), String>,
+    pub lang_gen: u64,
 
     // Animated Slide-over Game Drawer State
     pub selected_game_id: Option<String>,
@@ -420,6 +496,8 @@ impl LauncherApp {
             tab: NavTab::Library,
             search_query: String::new(),
             filter: LibraryFilter::All,
+            sort_mode: LibrarySort::Default,
+            platform_filter: String::new(),
             activity: ActivityState::default(),
             main_window_id: None,
             window_width: initial_window_width,
@@ -437,6 +515,8 @@ impl LauncherApp {
             rel_fg,
             rel_sr,
             rel_launcher,
+            translated_notes: HashMap::new(),
+            lang_gen: 0,
             selected_game_id: None,
             drawer_open: false,
             drawer_anim: 0.0,
@@ -518,6 +598,96 @@ impl LauncherApp {
         format!("NoExcuse Launcher v{}", env!("CARGO_PKG_VERSION"))
     }
 
+    fn load_cached_note_translations(&mut self) {
+        let lang = self.settings.language;
+        if lang == Language::En {
+            return;
+        }
+        let lang_code = lang.translate_code().to_string();
+        let pkg_dir = self.paths.packages_dir.clone();
+        let entries: Vec<(&str, String)> = [
+            ("fg", self.rel_fg.latest_tag.clone()),
+            ("sr", self.rel_sr.latest_tag.clone()),
+            ("launcher", self.rel_launcher.latest_tag.clone()),
+        ]
+        .into_iter()
+        .filter(|(_, t)| !t.is_empty())
+        .collect();
+        for (comp, tag) in entries {
+            let key = (comp.to_string(), tag.clone(), lang_code.clone());
+            if !self.translated_notes.contains_key(&key) {
+                if let Some(txt) = updater::load_cached_translated_notes(&pkg_dir, comp, &tag, lang) {
+                    self.translated_notes.insert(key, txt);
+                }
+            }
+        }
+    }
+
+    fn schedule_debounced_note_translation(&mut self) -> Task<Message> {
+        self.load_cached_note_translations();
+        if self.settings.language == Language::En || self.tab != NavTab::Updates {
+            return Task::none();
+        }
+        self.lang_gen = self.lang_gen.wrapping_add(1);
+        let gen = self.lang_gen;
+        Task::perform(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                gen
+            },
+            Message::LanguageDebounceFired,
+        )
+    }
+
+    fn trigger_release_note_translations(&mut self) -> Task<Message> {
+        self.load_cached_note_translations();
+        let lang = self.settings.language;
+        if lang == Language::En || self.tab != NavTab::Updates {
+            return Task::none();
+        }
+        let lang_code = lang.translate_code().to_string();
+        let pkg_dir = self.paths.packages_dir.clone();
+        let mut tasks = Vec::new();
+        for (comp, ri) in [
+            ("fg", &self.rel_fg),
+            ("sr", &self.rel_sr),
+            ("launcher", &self.rel_launcher),
+        ] {
+            if ri.latest_tag.is_empty() || ri.body.trim().is_empty() {
+                continue;
+            }
+            let key = (comp.to_string(), ri.latest_tag.clone(), lang_code.clone());
+            if self.translated_notes.contains_key(&key) {
+                continue;
+            }
+            let comp_s = comp.to_string();
+            let tag_s = ri.latest_tag.clone();
+            let body_s = ri.body.clone();
+            let lc = lang_code.clone();
+            let pdir = pkg_dir.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let client = updater::build_http_client();
+                    let translated =
+                        updater::translate_release_notes(&client, &comp_s, &tag_s, &body_s, lang, &pdir)
+                            .await;
+                    (comp_s, tag_s, lc, translated)
+                },
+                |(comp, tag, lang_code, text)| Message::ReleaseNotesTranslated {
+                    comp,
+                    tag,
+                    lang_code,
+                    text,
+                },
+            ));
+        }
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
+    }
+
     pub fn display_name_for(&self, g: &GameEntry) -> String {
         self.settings
             .game_override_str(&g.id, "customName")
@@ -561,26 +731,94 @@ impl LauncherApp {
             .collect()
     }
 
+    pub fn available_platforms(&self) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for g in &self.games {
+            if self.settings.game_override_bool(&g.id, "hidden") {
+                continue;
+            }
+            if !g.source.is_empty() && !seen.iter().any(|s| s.eq_ignore_ascii_case(&g.source)) {
+                seen.push(g.source.clone());
+            }
+        }
+        seen.sort_by_key(|s| match s.to_ascii_lowercase().as_str() {
+            "steam" => 0,
+            "epic" => 1,
+            "xbox" => 2,
+            "gog" => 3,
+            "ea" => 4,
+            "ubisoft" => 5,
+            "custom" => 6,
+            _ => 7,
+        });
+        seen
+    }
+
     pub fn filtered_games(&self) -> Vec<&GameEntry> {
         let mut list: Vec<&GameEntry> = self
             .games
             .iter()
-            .filter(|g| ui::library::matches_filter(self, g, self.filter, &self.search_query))
+            .filter(|g| {
+                ui::library::matches_filter(self, g, self.filter, &self.search_query)
+                    && (self.platform_filter.is_empty()
+                        || g.source.eq_ignore_ascii_case(&self.platform_filter))
+            })
             .collect();
-        // Pin favorites to top
-        list.sort_by(|a, b| {
-            let af = self.settings.game_override_bool(&a.id, "favorite");
-            let bf = self.settings.game_override_bool(&b.id, "favorite");
-            bf.cmp(&af).then_with(|| {
-                let am = a.fg_installed || a.sr_installed || a.opti_fg_installed || a.opti_sr_installed;
-                let bm = b.fg_installed || b.sr_installed || b.opti_fg_installed || b.opti_sr_installed;
-                bm.cmp(&am).then_with(|| {
+
+        match self.sort_mode {
+            LibrarySort::Default => {
+                list.sort_by(|a, b| {
+                    let af = self.settings.game_override_bool(&a.id, "favorite");
+                    let bf = self.settings.game_override_bool(&b.id, "favorite");
+                    bf.cmp(&af).then_with(|| {
+                        let am = a.fg_installed
+                            || a.sr_installed
+                            || a.opti_fg_installed
+                            || a.opti_sr_installed;
+                        let bm = b.fg_installed
+                            || b.sr_installed
+                            || b.opti_fg_installed
+                            || b.opti_sr_installed;
+                        bm.cmp(&am).then_with(|| {
+                            self.display_name_for(a)
+                                .to_lowercase()
+                                .cmp(&self.display_name_for(b).to_lowercase())
+                        })
+                    })
+                });
+            }
+            LibrarySort::NameAsc => {
+                list.sort_by(|a, b| {
                     self.display_name_for(a)
                         .to_lowercase()
                         .cmp(&self.display_name_for(b).to_lowercase())
-                })
-            })
-        });
+                });
+            }
+            LibrarySort::NameDesc => {
+                list.sort_by(|a, b| {
+                    self.display_name_for(b)
+                        .to_lowercase()
+                        .cmp(&self.display_name_for(a).to_lowercase())
+                });
+            }
+            LibrarySort::InstalledFirst => {
+                list.sort_by(|a, b| {
+                    let am = a.fg_installed
+                        || a.sr_installed
+                        || a.opti_fg_installed
+                        || a.opti_sr_installed;
+                    let bm = b.fg_installed
+                        || b.sr_installed
+                        || b.opti_fg_installed
+                        || b.opti_sr_installed;
+                    bm.cmp(&am).then_with(|| {
+                        self.display_name_for(a)
+                            .to_lowercase()
+                            .cmp(&self.display_name_for(b).to_lowercase())
+                    })
+                });
+            }
+        }
         list
     }
 
@@ -754,6 +992,9 @@ impl LauncherApp {
                         self.tab_anim = 0.0;
                         self.last_frame = Some(Instant::now());
                     }
+                    if tab == NavTab::Updates {
+                        return self.trigger_release_note_translations();
+                    }
                     if tab == NavTab::System {
                         let paths = self.paths.clone();
                         return Task::perform(
@@ -793,12 +1034,21 @@ impl LauncherApp {
                 Task::none()
             }
             Message::ToggleLanguage => {
-                self.settings.language = match self.settings.language {
-                    Language::Tr => Language::En,
-                    Language::En => Language::Tr,
-                };
+                self.settings.language = self.settings.language.next();
                 self.settings.save(&self.paths.settings_path);
-                Task::none()
+                self.schedule_debounced_note_translation()
+            }
+            Message::SelectLanguage(lang) => {
+                self.settings.language = lang;
+                self.settings.save(&self.paths.settings_path);
+                self.schedule_debounced_note_translation()
+            }
+            Message::LanguageDebounceFired(gen) => {
+                if gen == self.lang_gen {
+                    self.trigger_release_note_translations()
+                } else {
+                    Task::none()
+                }
             }
             Message::SelectTheme(id) => {
                 self.begin_theme_transition();
@@ -1102,6 +1352,17 @@ impl LauncherApp {
                 self.rel_fg = fg;
                 self.rel_sr = sr;
                 self.rel_launcher = ln;
+                self.trigger_release_note_translations()
+            }
+            Message::ReleaseNotesTranslated {
+                comp,
+                tag,
+                lang_code,
+                text,
+            } => {
+                if let Some(t) = text {
+                    self.translated_notes.insert((comp, tag, lang_code), t);
+                }
                 Task::none()
             }
             Message::DownloadComponentPackage(comp) => {
@@ -1462,7 +1723,11 @@ impl LauncherApp {
                     self.selected_game_id = Some(id.clone());
                     self.drawer_open = true;
                     self.drawer_want_fg = fg_installed || !sr_installed;
-                    self.drawer_want_sr = sr_installed || !fg_installed;
+                    self.drawer_want_sr = if self.gpu_info.is_rdna4 {
+                        sr_installed
+                    } else {
+                        sr_installed || !fg_installed
+                    };
                     self.drawer_optiscaler_mode = default_opti;
                     self.drawer_legacy_monolithic =
                         g.fg_installed && g.fg_is_monolithic && g.fg_proxy_dll.is_empty();
@@ -2704,6 +2969,186 @@ impl LauncherApp {
                     .spawn();
                 Task::none()
             }
+            Message::OpenSupportUrl => {
+                open_external_url(SUPPORT_URL);
+                Task::none()
+            }
+            Message::OpenGitHubIssues => {
+                open_external_url(GITHUB_ISSUES_URL);
+                Task::none()
+            }
+            Message::OpenGitHubReleases => {
+                open_external_url(GITHUB_RELEASES_URL);
+                Task::none()
+            }
+            Message::CycleSortMode => {
+                self.sort_mode = self.sort_mode.next();
+                Task::none()
+            }
+            Message::PlatformFilterChanged(p) => {
+                self.platform_filter = p;
+                Task::none()
+            }
+            Message::RepairGameMods(id) => {
+                if let Some(g) = self.games.iter().find(|x| x.id == id).cloned() {
+                    // Auto-select the broken/missing components for repair
+                    if g.has_optiscaler && (g.opti_fg_installed || g.opti_sr_installed) {
+                        self.drawer_optiscaler_mode = true;
+                        self.drawer_want_fg = g.opti_fg_installed || g.has_fg_backup;
+                        self.drawer_want_sr = g.opti_sr_installed || g.has_sr_backup;
+                    } else {
+                        self.drawer_optiscaler_mode = false;
+                        self.drawer_want_fg = g.has_fg_backup || g.fg_installed || g.has_mono_backup;
+                        self.drawer_want_sr = (g.has_sr_backup || g.sr_installed)
+                            && (!self.gpu_info.is_rdna4 || g.has_sr_backup || g.sr_installed);
+                    }
+                    if !self.drawer_want_fg && !self.drawer_want_sr {
+                        self.drawer_want_fg = true;
+                    }
+                    return self.update(Message::InstallSelectedForGame(id));
+                }
+                Task::none()
+            }
+            Message::ApplyQuickPreset(preset) => {
+                if let Some(ref mut fg) = self.drawer_fg_edit {
+                    match preset {
+                        QuickPreset::Balanced => {
+                            fg.mode = "DFG".into();
+                            fg.dfg_adaptive = true;
+                            fg.dfg_auto = true;
+                            fg.queue_cut = "Auto".into();
+                            fg.vrr_mode = 1;
+                            fg.fg_guard = true;
+                            fg.anti_ghost_mfg = true;
+                            fg.hud_fix = true;
+                            fg.depth_aware = true;
+                            fg.high_prio_present_queue = false;
+                        }
+                        QuickPreset::LowLatency => {
+                            fg.mode = "2x".into();
+                            fg.queue_cut = "Aggressive".into();
+                            fg.vrr_mode = 1;
+                            fg.fg_guard = true;
+                            fg.anti_ghost_mfg = true;
+                            fg.hud_fix = true;
+                            fg.high_prio_present_queue = true;
+                        }
+                        QuickPreset::MaxSmooth => {
+                            fg.mode = "DFG".into();
+                            fg.dfg_adaptive = true;
+                            fg.dfg_auto = true;
+                            fg.queue_cut = "Conservative".into();
+                            fg.vrr_mode = 1;
+                            fg.fg_guard = true;
+                            fg.anti_ghost_mfg = true;
+                            fg.depth_aware = true;
+                            fg.hud_fix = true;
+                            fg.tear_free = true;
+                        }
+                    }
+                    self.drawer_dfg_target_text = fg.dfg_target.to_string();
+                    self.drawer_manual_hz_text = fg.manual_hz.to_string();
+                    self.drawer_target_base_fps_text = fg.target_base_fps.to_string();
+                    self.drawer_fg_dirty = true;
+                }
+                Task::none()
+            }
+            Message::SaveDrawerAsDefaults => {
+                let s = i18n::t(self.settings.language);
+                if let Some(ref fg) = self.drawer_fg_edit {
+                    if let Ok(val) = serde_json::to_value(fg) {
+                        self.settings.extra.insert("defaultFgConfig".into(), val);
+                    }
+                }
+                if let Some(ref sr) = self.drawer_sr_edit {
+                    if let Ok(val) = serde_json::to_value(sr) {
+                        self.settings.extra.insert("defaultSrConfig".into(), val);
+                    }
+                }
+                self.settings.save(&self.paths.settings_path);
+                self.drawer_status_msg = Some((true, s.drawer_defaults_saved.to_string()));
+                Task::none()
+            }
+            Message::ApplyDrawerToAllInstalled => {
+                if self.drawer_saving {
+                    return Task::none();
+                }
+                let fg_opt = self.drawer_fg_edit.clone();
+                let sr_opt = self.drawer_sr_edit.clone();
+                let targets: Vec<(PathBuf, bool, bool, bool)> = self
+                    .games
+                    .iter()
+                    .filter(|g| {
+                        g.fg_installed || g.sr_installed || g.opti_fg_installed || g.opti_sr_installed
+                    })
+                    .map(|g| {
+                        let opti = g.opti_fg_installed || g.opti_sr_installed;
+                        let has_fg = g.fg_installed || g.opti_fg_installed;
+                        let has_sr = g.sr_installed || g.opti_sr_installed;
+                        (PathBuf::from(&g.dll_dir), opti, has_fg, has_sr)
+                    })
+                    .collect();
+                if targets.is_empty() {
+                    return Task::none();
+                }
+                let s = i18n::t(self.settings.language);
+                self.drawer_saving = true;
+                self.drawer_status_msg = Some((true, s.drawer_saving.to_string()));
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let mut updated = 0usize;
+                            for (dll_dir, opti, has_fg, has_sr) in targets {
+                                if has_fg {
+                                    if let Some(ref fg) = fg_opt {
+                                        ini_editor::save_fg_config_for_mode(&dll_dir, fg, opti)?;
+                                    }
+                                }
+                                if has_sr {
+                                    if let Some(ref sr) = sr_opt {
+                                        ini_editor::save_sr_config_for_mode(&dll_dir, sr, opti)?;
+                                    }
+                                }
+                                updated += 1;
+                            }
+                            Ok(updated)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Task error: {e}")))
+                    },
+                    Message::AppliedToAllInstalled,
+                )
+            }
+            Message::AppliedToAllInstalled(res) => {
+                self.drawer_saving = false;
+                let s = i18n::t(self.settings.language);
+                match res {
+                    Ok(count) => {
+                        if let Some(ref fg) = self.drawer_fg_edit {
+                            for g in &mut self.games {
+                                if g.fg_installed || g.opti_fg_installed {
+                                    g.fg_config = fg.clone();
+                                }
+                            }
+                        }
+                        if let Some(ref sr) = self.drawer_sr_edit {
+                            for g in &mut self.games {
+                                if g.sr_installed || g.opti_sr_installed {
+                                    g.sr_config = sr.clone();
+                                }
+                            }
+                        }
+                        self.drawer_fg_dirty = false;
+                        self.drawer_sr_dirty = false;
+                        self.drawer_status_msg =
+                            Some((true, format!("{count} {}", s.drawer_applied_all_fmt)));
+                    }
+                    Err(e) => {
+                        self.drawer_status_msg = Some((false, e));
+                    }
+                }
+                Task::none()
+            }
             Message::ExportProfile => Task::perform(
                 async move {
                     tokio::task::spawn_blocking(|| {
@@ -3146,6 +3591,77 @@ impl LauncherApp {
 
         let update_all_btn = ripple(update_raw, 10.0, rt.preset.is_light);
 
+        let sort_label = match self.sort_mode {
+            LibrarySort::Default => s.sort_default,
+            LibrarySort::NameAsc => s.sort_name_az,
+            LibrarySort::NameDesc => s.sort_name_za,
+            LibrarySort::InstalledFirst => s.sort_installed,
+        };
+        let sort_btn = ripple(
+            button(text(sort_label).size(11).wrapping(text::Wrapping::None))
+                .padding([5, 10])
+                .style(move |_, st| rt.secondary_button(st))
+                .on_press(Message::CycleSortMode),
+            999.0,
+            rt.preset.is_light,
+        );
+
+        let platforms = self.available_platforms();
+        let mut sub_row = Row::new().spacing(6).align_y(Alignment::Center);
+        if platforms.len() > 1 {
+            let all_active = self.platform_filter.is_empty();
+            sub_row = sub_row.push(ripple(
+                button(text(s.platform_all).size(11).wrapping(text::Wrapping::None))
+                    .padding([4, 10])
+                    .style(move |_, st| {
+                        if all_active {
+                            let mut st2 = rt.primary_button(st);
+                            st2.border.radius = 999.0.into();
+                            st2
+                        } else {
+                            let mut st2 = rt.secondary_button(st);
+                            st2.border.radius = 999.0.into();
+                            st2
+                        }
+                    })
+                    .on_press(Message::PlatformFilterChanged(String::new())),
+                999.0,
+                rt.preset.is_light,
+            ));
+            for plat in platforms {
+                let active = self.platform_filter.eq_ignore_ascii_case(&plat);
+                let p_val = plat.clone();
+                sub_row = sub_row.push(ripple(
+                    button(text(plat).size(11).wrapping(text::Wrapping::None))
+                        .padding([4, 10])
+                        .style(move |_, st| {
+                            if active {
+                                let mut st2 = rt.primary_button(st);
+                                st2.border.radius = 999.0.into();
+                                st2
+                            } else {
+                                let mut st2 = rt.secondary_button(st);
+                                st2.border.radius = 999.0.into();
+                                st2
+                            }
+                        })
+                        .on_press(Message::PlatformFilterChanged(p_val)),
+                    999.0,
+                    rt.preset.is_light,
+                ));
+            }
+        }
+        sub_row = sub_row.push(horizontal_space()).push(sort_btn);
+
+        let sub_bar = container(sub_row.width(Length::Fill))
+            .padding(iced::Padding {
+                top: 2.0,
+                right: 22.0,
+                bottom: 4.0,
+                left: 22.0,
+            })
+            .width(Length::Fill);
+
         let topbar_inner: Element<'a, Message> = if compact_topbar {
             // Two-row responsive topbar for narrow windows / 720p-1080p high-DPI screens:
             // Row 1 keeps clear of the 138px window controls; Row 2 uses full width for filter pills.
@@ -3171,32 +3687,37 @@ impl LauncherApp {
                 .padding(iced::Padding {
                     top: 6.0,
                     right: 22.0,
-                    bottom: 6.0,
+                    bottom: 2.0,
                     left: 22.0,
                 })
                 .width(Length::Fill),
+                sub_bar,
             ]
             .width(Length::Fill)
             .into()
         } else {
-            container(
-                row![
-                    search_box,
-                    horizontal_space(),
-                    filter_group,
-                    view_toggle,
-                    update_all_btn,
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
+            column![
+                container(
+                    row![
+                        search_box,
+                        horizontal_space(),
+                        filter_group,
+                        view_toggle,
+                        update_all_btn,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .padding(iced::Padding {
+                    top: 10.0,
+                    right: 144.0,
+                    bottom: 4.0,
+                    left: 22.0,
+                })
                 .width(Length::Fill),
-            )
-            .padding(iced::Padding {
-                top: 10.0,
-                right: 144.0,
-                bottom: 6.0,
-                left: 22.0,
-            })
+                sub_bar,
+            ]
             .width(Length::Fill)
             .into()
         };
@@ -3340,10 +3861,7 @@ impl LauncherApp {
         .clip(true)
         .style(move |_| rt.elevated_card_style());
 
-        let lang_label = match self.settings.language {
-            Language::Tr => "TR",
-            Language::En => "EN",
-        };
+        let lang_label = self.settings.language.code();
         let mut scan_btn_raw = button(
             row![
                 icons::scan(rt.text_primary),
@@ -3371,9 +3889,38 @@ impl LauncherApp {
         ]
         .spacing(8);
 
+        let support_btn = ripple(
+            button(
+                row![
+                    icons::heart(rt.accent),
+                    text(s.btn_support).size(12).color(rt.text_primary),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(move |_, st| {
+                let mut base = rt.secondary_button(st);
+                let border_alpha = match st {
+                    button::Status::Hovered | button::Status::Pressed => 0.65,
+                    _ => 0.30,
+                };
+                base.border.color = Color {
+                    a: border_alpha,
+                    ..rt.accent
+                };
+                base
+            })
+            .on_press(Message::OpenSupportUrl),
+            (rt.radius * 0.75).max(8.0),
+            rt.preset.is_light,
+        );
+
         let sidebar_body = column![
             nav,
             vertical_space(),
+            support_btn,
             gpu_chip,
             footer_actions,
         ]

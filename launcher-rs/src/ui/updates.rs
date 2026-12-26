@@ -4,8 +4,8 @@ use crate::core::updater::ReleaseInfo;
 use crate::i18n::Strings;
 use crate::icons;
 use crate::theme::ResolvedTheme;
-use crate::widgets::ripple;
-use iced::widget::{button, column, container, horizontal_space, row, scrollable, text, Column};
+use crate::widgets::{ripple, text};
+use iced::widget::{button, column, container, horizontal_space, row, scrollable, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 /// Modern Updates view with:
@@ -107,13 +107,35 @@ pub fn view_updates<'a>(
         .into()
     };
 
+    let is_rtl = app.settings.language.is_rtl();
+    let h_align = if is_rtl {
+        iced::alignment::Horizontal::Right
+    } else {
+        iced::alignment::Horizontal::Left
+    };
+    let lang_code = app.settings.language.translate_code();
+    let translated_for = |comp: &str, ri: &ReleaseInfo| -> Option<&'a str> {
+        if app.settings.language == crate::config::Language::En || ri.latest_tag.is_empty() {
+            return None;
+        }
+        app.translated_notes
+            .get(&(comp.to_string(), ri.latest_tag.clone(), lang_code.to_string()))
+            .map(|s| s.as_str())
+    };
+
     // Section 1: Component Releases with spacious Markdown-formatted release notes
     let comp_section = column![
-        text(s.updates_components).size(15).color(rt.text_primary),
+        text(s.updates_components)
+            .size(15)
+            .color(rt.text_primary)
+            .align_x(h_align)
+            .width(Length::Fill),
         release_card(
             "NoExcuse-FG",
             "2×–6× / Auto ML Frame Generation",
             &app.rel_fg,
+            translated_for("fg", &app.rel_fg),
+            is_rtl,
             rt,
             s,
             rt.accent,
@@ -125,6 +147,8 @@ pub fn view_updates<'a>(
             "NoExcuse-SR",
             "FSR4+ / FSR4− / FSR4− Lite Super Resolution",
             &app.rel_sr,
+            translated_for("sr", &app.rel_sr),
+            is_rtl,
             rt,
             s,
             rt.accent_secondary,
@@ -136,6 +160,8 @@ pub fn view_updates<'a>(
             "NoExcuse Launcher",
             "Native Rust Desktop App",
             &app.rel_launcher,
+            translated_for("launcher", &app.rel_launcher),
+            is_rtl,
             rt,
             s,
             rt.success,
@@ -221,7 +247,9 @@ pub fn view_updates<'a>(
     let games_section = column![
         text(format!("{} ({pending_count})", s.updates_pending_games))
             .size(15)
-            .color(rt.text_primary),
+            .color(rt.text_primary)
+            .align_x(h_align)
+            .width(Length::Fill),
         pending_col,
     ]
     .spacing(10);
@@ -247,6 +275,8 @@ fn release_card<'a>(
     name: &'static str,
     subtitle: &'static str,
     ri: &'a ReleaseInfo,
+    translated_body: Option<&'a str>,
+    is_rtl: bool,
     rt: ResolvedTheme,
     s: &'static Strings,
     tint: Color,
@@ -416,8 +446,10 @@ fn release_card<'a>(
 
     if let Some(ref err) = ri.error {
         card_col = card_col.push(text(err.as_str()).size(12).color(rt.warning));
+    } else if let Some(tr_body) = translated_body {
+        card_col = card_col.push(render_markdown_notes(tr_body, is_rtl, rt));
     } else if !ri.body.trim().is_empty() {
-        card_col = card_col.push(render_markdown_notes(&ri.body, rt));
+        card_col = card_col.push(render_markdown_notes(&ri.body, false, rt));
     }
 
     container(card_col)
@@ -429,14 +461,27 @@ fn release_card<'a>(
 
 /// Clean, spacious Markdown renderer for GitHub release notes (headings, bullets, paragraphs).
 /// Completely replaces the old cramped CMD-style box!
-fn render_markdown_notes<'a>(body: &'a str, rt: ResolvedTheme) -> Element<'a, Message> {
+fn render_markdown_notes<'a>(body: &'a str, is_rtl: bool, rt: ResolvedTheme) -> Element<'a, Message> {
+    let repaired = crate::core::updater::repair_mojibake(body);
+    let h_align = if is_rtl {
+        iced::alignment::Horizontal::Right
+    } else {
+        iced::alignment::Horizontal::Left
+    };
+    let bidi = |s: String| -> String {
+        if is_rtl {
+            format!("\u{200F}{s}")
+        } else {
+            s
+        }
+    };
     let mut col = Column::new().spacing(6).width(Length::Fill);
     let mut lines_shown = 0usize;
     let mut in_code_fence = false;
 
-    for raw in body.lines() {
+    for raw in repaired.lines() {
         if lines_shown >= 28 {
-            col = col.push(text("…").size(12).color(rt.text_muted));
+            col = col.push(text("…").size(12).color(rt.text_muted).align_x(h_align).width(Length::Fill));
             break;
         }
         let line = raw.trim();
@@ -450,7 +495,7 @@ fn render_markdown_notes<'a>(body: &'a str, rt: ResolvedTheme) -> Element<'a, Me
         if in_code_fence {
             lines_shown += 1;
             col = col.push(
-                text(raw.trim_end())
+                text(raw.trim_end().to_string())
                     .size(12)
                     .color(rt.text_muted)
                     .wrapping(text::Wrapping::Word),
@@ -469,9 +514,11 @@ fn render_markdown_notes<'a>(body: &'a str, rt: ResolvedTheme) -> Element<'a, Me
         if let Some(q) = line.strip_prefix("> ") {
             col = col.push(
                 container(
-                    text(strip_inline_md(q))
+                    text(bidi(strip_inline_md(q)))
                         .size(12)
                         .color(rt.text_primary)
+                        .align_x(h_align)
+                        .width(Length::Fill)
                         .wrapping(text::Wrapping::Word),
                 )
                 .padding([6, 12])
@@ -497,9 +544,11 @@ fn render_markdown_notes<'a>(body: &'a str, rt: ResolvedTheme) -> Element<'a, Me
                 .collect();
             if !cells.is_empty() {
                 col = col.push(
-                    text(cells.join("  •  "))
+                    text(bidi(cells.join("  •  ")))
                         .size(12)
                         .color(rt.text_muted)
+                        .align_x(h_align)
+                        .width(Length::Fill)
                         .wrapping(text::Wrapping::Word),
                 );
             }
@@ -508,31 +557,53 @@ fn render_markdown_notes<'a>(body: &'a str, rt: ResolvedTheme) -> Element<'a, Me
 
         let clean = strip_inline_md(line);
         if let Some(h) = line.strip_prefix("### ") {
-            col = col.push(text(strip_inline_md(h)).size(13).color(rt.accent_secondary));
+            col = col.push(
+                text(bidi(strip_inline_md(h)))
+                    .size(13)
+                    .color(rt.accent_secondary)
+                    .align_x(h_align)
+                    .width(Length::Fill),
+            );
         } else if let Some(h) = line.strip_prefix("## ") {
-            col = col.push(text(strip_inline_md(h)).size(14).color(rt.text_primary));
+            col = col.push(
+                text(bidi(strip_inline_md(h)))
+                    .size(14)
+                    .color(rt.text_primary)
+                    .align_x(h_align)
+                    .width(Length::Fill),
+            );
         } else if let Some(h) = line.strip_prefix("# ") {
-            col = col.push(text(strip_inline_md(h)).size(15).color(rt.text_primary));
+            col = col.push(
+                text(bidi(strip_inline_md(h)))
+                    .size(15)
+                    .color(rt.text_primary)
+                    .align_x(h_align)
+                    .width(Length::Fill),
+            );
         } else if let Some(b) = line
             .strip_prefix("- ")
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("• "))
         {
-            col = col.push(
-                row![
-                    text("•").size(13).color(rt.accent),
-                    text(strip_inline_md(b))
-                        .size(13)
-                        .color(rt.text_muted)
-                        .wrapping(text::Wrapping::Word),
-                ]
-                .spacing(8),
-            );
+            let body_txt = text(bidi(strip_inline_md(b)))
+                .size(13)
+                .color(rt.text_muted)
+                .align_x(h_align)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::Word);
+            let bullet_row = if is_rtl {
+                row![body_txt, text("•").size(13).color(rt.accent)].spacing(8)
+            } else {
+                row![text("•").size(13).color(rt.accent), body_txt].spacing(8)
+            };
+            col = col.push(bullet_row.width(Length::Fill));
         } else {
             col = col.push(
-                text(clean)
+                text(bidi(clean))
                     .size(13)
                     .color(rt.text_muted)
+                    .align_x(h_align)
+                    .width(Length::Fill)
                     .wrapping(text::Wrapping::Word),
             );
         }

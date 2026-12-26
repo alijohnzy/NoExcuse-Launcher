@@ -91,6 +91,12 @@ jobs:
           - **Portable Archive:** ``$zipName`` *(standalone ``NoExcuseLauncher.exe`` + script installer)*
 
           ## Highlights
+          - **10-Language Localization, Auto-Translated Release Notes & Workflow Power-Ups (``v2.1.0``):**
+            - Added full 10-language UI localization (**Türkçe**, **English**, **Deutsch**, **Français**, **Español**, **Italiano**, **Русский**, **العربية** with RTL support, **日本語**, and **简体中文**) with direct language selector
+            - Added automatic on-demand Release Notes translation with local disk caching, debounced language switching, and UTF-8/CP1252 mojibake repair
+            - Added **Mod Integrity Checks & One-Click Repair** to detect missing or broken mod files per game and repair them directly from the Game Drawer
+            - Added **Quick FG Presets** (``Balanced``, ``Low Latency``, ``Max Smooth``), **Save as Defaults**, and **Apply to All Installed** batch configuration in the Game Drawer
+            - Added **Library Sort Mode** cycling and dynamic **Platform Filter** chips alongside quick Support / GitHub Issues / Releases links
           - **Windowing, GPU Acceleration & Multi-Resolution Polish (``v2.0.5``):**
             - Fixed maximizing (or double-clicking the titlebar) hiding the window after restoring from the system tray via shortcut/single-instance launch (synced restore via named Win32 event + `Mode::Windowed` chain)
             - Fixed severe UI/animation stutter at 1440p/4K on systems with virtual display drivers (e.g., Sunshine/Apollo/SudoMaker) by defaulting `WGPU_POWER_PREFERENCE=high` so `wgpu` uses the hardware GPU instead of falling back to CPU Microsoft WARP (`d3d10warp.dll`)

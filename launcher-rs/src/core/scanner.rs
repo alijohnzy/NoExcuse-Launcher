@@ -57,6 +57,8 @@ pub struct GameEntry {
     pub anti_cheat_detected: bool,
     pub anti_cheat_vendors: Vec<String>,
     pub anti_cheat_matches: Vec<String>,
+    #[serde(default)]
+    pub mod_integrity_issues: Vec<String>,
 }
 
 /// Strict path exclusion guard: never traverse user backup/document folders.
@@ -1100,6 +1102,31 @@ pub fn inspect_game(
     let (cover_path, hero_path) =
         resolve_local_cover_art(&id, &steam_app_id, covers_dir, steam_libs);
 
+    let mut mod_integrity_issues = Vec::new();
+    if has_fg_backup && !fg_installed {
+        mod_integrity_issues.push(
+            "NoExcuse-FG backup found, but active FG DLL is stock or missing (e.g. after game verify)."
+                .to_string(),
+        );
+    }
+    if has_sr_backup && !sr_installed {
+        mod_integrity_issues.push(
+            "NoExcuse-SR backup found, but active SR DLL is stock or missing (e.g. after game verify)."
+                .to_string(),
+        );
+    }
+    if has_mono_backup && !fg_installed && !sr_installed {
+        mod_integrity_issues.push(
+            "Monolithic FSR backup found, but NoExcuse DLL is missing or overwritten.".to_string(),
+        );
+    }
+    if (opti_fg_installed || opti_sr_installed) && optiscaler_status != "v10_ready" {
+        mod_integrity_issues.push(
+            "OptiScaler plugin files exist, but OptiScaler host proxy is incomplete or missing."
+                .to_string(),
+        );
+    }
+
     GameEntry {
         id,
         name,
@@ -1142,6 +1169,7 @@ pub fn inspect_game(
         anti_cheat_detected,
         anti_cheat_vendors,
         anti_cheat_matches,
+        mod_integrity_issues,
     }
 }
 

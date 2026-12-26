@@ -2,8 +2,8 @@ use crate::app::{LauncherApp, Message};
 use crate::i18n::Strings;
 use crate::icons;
 use crate::theme::ResolvedTheme;
-use crate::widgets::ripple;
-use iced::widget::{button, column, container, horizontal_space, row, scrollable, text, Column};
+use crate::widgets::{ripple, text};
+use iced::widget::{button, column, container, horizontal_space, row, scrollable, Column};
 use iced::{Alignment, Element, Length};
 
 pub fn view_folders<'a>(
@@ -29,19 +29,38 @@ pub fn view_folders<'a>(
         rt.preset.is_light,
     );
 
-    let section_header = row![
-        text(s.folders_title).size(22).color(rt.text_primary),
-        horizontal_space(),
-        add_btn,
-    ]
+    let is_rtl = app.settings.language.is_rtl();
+    let h_align = if is_rtl {
+        iced::alignment::Horizontal::Right
+    } else {
+        iced::alignment::Horizontal::Left
+    };
+    let title_txt = text(s.folders_title).size(22).color(rt.text_primary);
+    let section_header = if is_rtl {
+        row![add_btn, horizontal_space(), title_txt]
+    } else {
+        row![title_txt, horizontal_space(), add_btn]
+    }
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
     let mut list_col = Column::new().spacing(10).width(Length::Fill);
-    list_col = list_col.push(text(s.folders_sub).size(13).color(rt.text_muted));
+    list_col = list_col.push(
+        text(if is_rtl { format!("\u{200F}{}", s.folders_sub) } else { s.folders_sub.to_string() })
+            .size(13)
+            .color(rt.text_muted)
+            .align_x(h_align)
+            .width(Length::Fill),
+    );
 
     if app.settings.custom_folders.is_empty() {
-        list_col = list_col.push(text(s.folders_empty).size(13).color(rt.text_muted));
+        list_col = list_col.push(
+            text(if is_rtl { format!("\u{200F}{}", s.folders_empty) } else { s.folders_empty.to_string() })
+                .size(13)
+                .color(rt.text_muted)
+                .align_x(h_align)
+                .width(Length::Fill),
+        );
     } else {
         for folder in &app.settings.custom_folders {
             let f_rm = folder.clone();

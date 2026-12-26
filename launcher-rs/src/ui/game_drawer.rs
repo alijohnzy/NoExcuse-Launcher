@@ -1,12 +1,12 @@
-use crate::app::{LauncherApp, Message};
+use crate::app::{LauncherApp, Message, QuickPreset};
 use crate::core::scanner::GameEntry;
 use crate::i18n::Strings;
 use crate::icons;
 use crate::theme::ResolvedTheme;
-use crate::widgets::{ripple, slide_x};
+use crate::widgets::{ripple, slide_x, text};
 use iced::widget::{
     button, checkbox, column, container, horizontal_space, image as iced_image, mouse_area, row,
-    scrollable, stack, text, text_input, toggler, vertical_space,
+    scrollable, stack, text_input, toggler, vertical_space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Vector};
 
@@ -293,6 +293,90 @@ pub fn view_game_drawer<'a>(
         );
     }
 
+    if !game.mod_integrity_issues.is_empty() {
+        let can_repair = !job_busy && (!game.anti_cheat_detected || ac_confirmed);
+        let mut repair_btn_raw = button(
+            row![
+                icons::reset(rt.text_primary),
+                text(s.drawer_integrity_repair)
+                    .size(12)
+                    .color(rt.text_primary),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 13])
+        .style(move |_, st| rt.secondary_button(st));
+        if can_repair {
+            repair_btn_raw = repair_btn_raw.on_press(Message::RepairGameMods(game.id.clone()));
+        }
+
+        let mut issue_col = column![
+            row![
+                icons::shield(rt.warning),
+                text(s.drawer_integrity_title).size(12).color(rt.warning),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+        for iss in &game.mod_integrity_issues {
+            issue_col = issue_col.push(
+                text(format!("• {iss}"))
+                    .size(11)
+                    .color(rt.text_muted)
+                    .wrapping(text::Wrapping::Word),
+            );
+        }
+        issue_col = issue_col.push(ripple(repair_btn_raw, 8.0, rt.preset.is_light));
+
+        sections = sections.push(
+            container(issue_col)
+                .padding(12)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color { a: 0.14, ..rt.warning })),
+                    border: Border {
+                        color: Color { a: 0.55, ..rt.warning },
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+
+    if app.gpu_info.vendor_id != 0 && app.gpu_info.vendor_id != 0x1002 {
+        sections = sections.push(
+            container(
+                column![
+                    row![
+                        icons::shield(rt.warning),
+                        text(s.drawer_non_amd_warn_title).size(12).color(rt.warning),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                    text(s.drawer_non_amd_warn)
+                        .size(11)
+                        .color(rt.text_muted)
+                        .wrapping(text::Wrapping::Word),
+                ]
+                .spacing(5),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color { a: 0.12, ..rt.warning })),
+                border: Border {
+                    color: Color { a: 0.45, ..rt.warning },
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
     if game.anti_cheat_detected {
         let vendors = game.anti_cheat_vendors.join(", ");
         let ac_box = container(
@@ -562,14 +646,80 @@ pub fn view_game_drawer<'a>(
                 .color(rt.text_muted),
             ]
             .align_y(Alignment::Center),
-        )
-        .push(
-            row![
-                ripple(install_btn_raw, 10.0, rt.preset.is_light),
-                ripple(uninstall_btn_raw, 10.0, rt.preset.is_light),
-            ]
-            .spacing(10),
         );
+
+    if app.gpu_info.is_rdna4 && app.drawer_want_sr {
+        mod_col = mod_col.push(
+            container(
+                column![
+                    row![
+                        icons::shield(rt.warning),
+                        text(s.drawer_rdna4_sr_warn_title)
+                            .size(11)
+                            .color(rt.warning),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(s.drawer_rdna4_sr_warn)
+                        .size(11)
+                        .color(rt.text_muted)
+                        .wrapping(text::Wrapping::Word),
+                ]
+                .spacing(4),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color { a: 0.12, ..rt.warning })),
+                border: Border {
+                    color: Color { a: 0.48, ..rt.warning },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
+    mod_col = mod_col.push(
+        row![
+            ripple(install_btn_raw, 10.0, rt.preset.is_light),
+            ripple(uninstall_btn_raw, 10.0, rt.preset.is_light),
+        ]
+        .spacing(10),
+    );
+
+    if game.fg_installed || game.sr_installed || game.opti_fg_installed || game.opti_sr_installed {
+        let mut hint = s.drawer_hotkeys_hint.to_string();
+        if game.has_optiscaler {
+            hint.push_str("  •  [Insert] OptiScaler");
+        }
+        mod_col = mod_col.push(
+            container(
+                text(hint)
+                    .size(11)
+                    .color(rt.text_muted)
+                    .wrapping(text::Wrapping::Word),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color {
+                    a: 0.08,
+                    ..rt.accent
+                })),
+                border: Border {
+                    color: Color {
+                        a: 0.25,
+                        ..rt.accent
+                    },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
 
     let mod_card = container(mod_col)
         .padding(16)
@@ -634,8 +784,41 @@ pub fn view_game_drawer<'a>(
         ]
         .spacing(6);
 
+        let preset_row = column![
+            text(s.drawer_presets_label).size(11).color(rt.text_muted),
+            row![
+                ripple(
+                    button(text(s.preset_balanced).size(11).color(rt.text_primary))
+                        .padding([5, 10])
+                        .style(move |_, st| rt.secondary_button(st))
+                        .on_press(Message::ApplyQuickPreset(QuickPreset::Balanced)),
+                    8.0,
+                    rt.preset.is_light,
+                ),
+                ripple(
+                    button(text(s.preset_low_latency).size(11).color(rt.text_primary))
+                        .padding([5, 10])
+                        .style(move |_, st| rt.secondary_button(st))
+                        .on_press(Message::ApplyQuickPreset(QuickPreset::LowLatency)),
+                    8.0,
+                    rt.preset.is_light,
+                ),
+                ripple(
+                    button(text(s.preset_max_smooth).size(11).color(rt.text_primary))
+                        .padding([5, 10])
+                        .style(move |_, st| rt.secondary_button(st))
+                        .on_press(Message::ApplyQuickPreset(QuickPreset::MaxSmooth)),
+                    8.0,
+                    rt.preset.is_light,
+                ),
+            ]
+            .spacing(6),
+        ]
+        .spacing(5);
+
         let mut cfg_col = column![
             text(s.drawer_quick_settings).size(14).color(rt.text_primary),
+            preset_row,
             column![
                 text("Frame Gen Mode").size(11).color(rt.text_muted),
                 fg_modes,
@@ -894,9 +1077,36 @@ pub fn view_game_drawer<'a>(
             save_btn_raw = save_btn_raw.on_press(Message::SaveDrawerConfigs(game.id.clone()));
         }
 
-        let save_row = row![ripple(save_btn_raw, 10.0, rt.preset.is_light)]
-            .spacing(10)
-            .align_y(Alignment::Center);
+        let mut apply_all_btn = button(
+            text(s.drawer_apply_all)
+                .size(11)
+                .color(rt.text_muted),
+        )
+        .padding([7, 11])
+        .style(move |_, st| rt.secondary_button(st));
+        if !app.drawer_saving {
+            apply_all_btn = apply_all_btn.on_press(Message::ApplyDrawerToAllInstalled);
+        }
+
+        let defaults_btn = button(
+            text(s.drawer_save_defaults)
+                .size(11)
+                .color(rt.text_muted),
+        )
+        .padding([7, 11])
+        .style(move |_, st| rt.secondary_button(st))
+        .on_press(Message::SaveDrawerAsDefaults);
+
+        let save_row = column![
+            row![
+                ripple(save_btn_raw, 10.0, rt.preset.is_light),
+                ripple(defaults_btn, 10.0, rt.preset.is_light),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            ripple(apply_all_btn, 10.0, rt.preset.is_light),
+        ]
+        .spacing(8);
 
         cfg_col = cfg_col.push(save_row);
 

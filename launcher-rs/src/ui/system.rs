@@ -3,10 +3,10 @@ use crate::core::diagnostics::{format_bytes, CacheTarget};
 use crate::i18n::Strings;
 use crate::icons;
 use crate::theme::ResolvedTheme;
-use crate::widgets::ripple;
-use crate::config::TrayBehavior;
+use crate::widgets::{ripple, text};
+use crate::config::{Language, TrayBehavior};
 use iced::widget::{
-    button, column, container, horizontal_space, row, scrollable, text, toggler,
+    button, column, container, horizontal_space, row, scrollable, toggler,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
@@ -15,6 +15,50 @@ pub fn view_system<'a>(
     rt: ResolvedTheme,
     s: &'static Strings,
 ) -> Element<'a, Message> {
+    let lang_btn = |lang: Language| {
+        let active = app.settings.language == lang;
+        ripple(
+            button(
+                text(lang.native_name())
+                    .size(12)
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Length::Fixed(112.0))
+            .padding([8, 10])
+            .style(move |_, st| rt.nav_button(active, st))
+            .on_press(Message::SelectLanguage(lang)),
+            10.0,
+            rt.preset.is_light,
+        )
+    };
+
+    let lang_card = container(
+        column![
+            text(s.sys_language_title).size(16).color(rt.text_primary),
+            row![
+                lang_btn(Language::Tr),
+                lang_btn(Language::En),
+                lang_btn(Language::De),
+                lang_btn(Language::Fr),
+                lang_btn(Language::Es),
+            ]
+            .spacing(8),
+            row![
+                lang_btn(Language::It),
+                lang_btn(Language::Ru),
+                lang_btn(Language::Ar),
+                lang_btn(Language::Ja),
+                lang_btn(Language::Zh),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10),
+    )
+    .padding(20)
+    .width(Length::Fill)
+    .style(move |_| rt.card_style());
+
     let tray_btn = |label: &'static str, tb: TrayBehavior| {
         let active = app.settings.tray_behavior == tb;
         ripple(
@@ -43,25 +87,48 @@ pub fn view_system<'a>(
     .width(Length::Fill)
     .style(move |_| rt.card_style());
 
+    let is_rtl = app.settings.language.is_rtl();
+    let h_align = if is_rtl {
+        iced::alignment::Horizontal::Right
+    } else {
+        iced::alignment::Horizontal::Left
+    };
     let toggle_row = |title: &'static str,
                       desc: &'static str,
                       val: bool,
                       on_toggle: fn(bool) -> Message| {
-        row![
-            column![
-                text(title).size(13).color(rt.text_primary),
-                text(desc).size(11).color(rt.text_muted),
-            ]
-            .spacing(2),
-            horizontal_space(),
-            toggler(val).on_toggle(on_toggle),
+        let label_col = column![
+            text(if is_rtl { format!("\u{200F}{title}") } else { title.to_string() })
+                .size(13)
+                .color(rt.text_primary)
+                .align_x(h_align)
+                .width(Length::Fill),
+            text(if is_rtl { format!("\u{200F}{desc}") } else { desc.to_string() })
+                .size(11)
+                .color(rt.text_muted)
+                .align_x(h_align)
+                .width(Length::Fill),
         ]
-        .align_y(Alignment::Center)
+        .spacing(2)
+        .width(Length::Fill);
+        if is_rtl {
+            row![toggler(val).on_toggle(on_toggle), label_col]
+                .spacing(12)
+                .align_y(Alignment::Center)
+        } else {
+            row![label_col, toggler(val).on_toggle(on_toggle)]
+                .spacing(12)
+                .align_y(Alignment::Center)
+        }
     };
 
     let startup_card = container(
         column![
-            text(s.sys_startup_title).size(16).color(rt.text_primary),
+            text(s.sys_startup_title)
+                .size(16)
+                .color(rt.text_primary)
+                .align_x(h_align)
+                .width(Length::Fill),
             toggle_row(
                 s.sys_start_with_windows,
                 s.sys_start_with_windows_desc,
@@ -124,13 +191,59 @@ pub fn view_system<'a>(
         rt.preset.is_light,
     );
 
+    let report_issue_btn = ripple(
+        button(
+            row![
+                icons::shield(rt.text_primary),
+                text(s.sys_report_issue).size(12).color(rt.text_primary),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 14])
+        .style(move |_, st| rt.secondary_button(st))
+        .on_press(Message::OpenGitHubIssues),
+        10.0,
+        rt.preset.is_light,
+    );
+
+    let release_notes_btn = ripple(
+        button(
+            row![
+                icons::updates(rt.text_primary),
+                text(s.sys_release_notes).size(12).color(rt.text_primary),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 14])
+        .style(move |_, st| rt.secondary_button(st))
+        .on_press(Message::OpenGitHubReleases),
+        10.0,
+        rt.preset.is_light,
+    );
+
     let diag_card = container(
         column![
-            text(s.sys_diag_title).size(16).color(rt.text_primary),
-            text(s.sys_diag_desc).size(12).color(rt.text_muted),
+            text(s.sys_diag_title)
+                .size(16)
+                .color(rt.text_primary)
+                .align_x(h_align)
+                .width(Length::Fill),
+            text(if is_rtl { format!("\u{200F}{}", s.sys_diag_desc) } else { s.sys_diag_desc.to_string() })
+                .size(12)
+                .color(rt.text_muted)
+                .align_x(h_align)
+                .width(Length::Fill),
             row![
                 ripple(diag_btn, 10.0, false),
                 open_data_btn,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                report_issue_btn,
+                release_notes_btn,
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -375,6 +488,7 @@ pub fn view_system<'a>(
     }
 
     content = content
+        .push(lang_card)
         .push(tray_card)
         .push(startup_card)
         .push(diag_card)

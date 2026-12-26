@@ -139,7 +139,365 @@ fn load_release_cache(
     include_prereleases: bool,
 ) -> Option<CachedReleaseEntry> {
     let raw = fs::read_to_string(release_cache_path(pkg_root, comp, include_prereleases)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut entry: CachedReleaseEntry = serde_json::from_str(&raw).ok()?;
+    entry.release.title = repair_mojibake(&entry.release.title);
+    entry.release.body = repair_mojibake(&entry.release.body);
+    Some(entry)
+}
+
+/// Repairs UTF-8 text that was mis-decoded as Windows-1252 / Latin-1 and re-encoded as UTF-8
+/// (e.g., `â€”` -> `—`, `â€“` -> `–`, `Ã—` -> `×`, `â†’` -> `→`, `â€¢` -> `•`).
+pub fn repair_mojibake(input: &str) -> String {
+    if !input.contains('Ã') && !input.contains('â') && !input.contains('Â') && !input.contains('Î') {
+        return input.to_string();
+    }
+    fn char_to_cp1252(c: char) -> Option<u8> {
+        let u = c as u32;
+        if u <= 0xFF {
+            return Some(u as u8);
+        }
+        match c {
+            '\u{20AC}' => Some(0x80), // €
+            '\u{201A}' => Some(0x82), // ‚
+            '\u{0192}' => Some(0x83), // ƒ
+            '\u{201E}' => Some(0x84), // „
+            '\u{2026}' => Some(0x85), // …
+            '\u{2020}' => Some(0x86), // †
+            '\u{2021}' => Some(0x87), // ‡
+            '\u{02C6}' => Some(0x88), // ˆ
+            '\u{2030}' => Some(0x89), // ‰
+            '\u{0160}' => Some(0x8A), // Š
+            '\u{2039}' => Some(0x8B), // ‹
+            '\u{0152}' => Some(0x8C), // Œ
+            '\u{017D}' => Some(0x8E), // Ž
+            '\u{2018}' => Some(0x91), // ‘
+            '\u{2019}' => Some(0x92), // ’
+            '\u{201C}' => Some(0x93), // “
+            '\u{201D}' => Some(0x94), // ”
+            '\u{2022}' => Some(0x95), // •
+            '\u{2013}' => Some(0x96), // –
+            '\u{2014}' => Some(0x97), // —
+            '\u{02DC}' => Some(0x98), // ˜
+            '\u{2122}' => Some(0x99), // ™
+            '\u{0161}' => Some(0x9A), // š
+            '\u{203A}' => Some(0x9B), // ›
+            '\u{0153}' => Some(0x9C), // œ
+            '\u{017E}' => Some(0x9E), // ž
+            '\u{0178}' => Some(0x9F), // Ÿ
+            _ => None,
+        }
+    }
+
+    // Attempt full-string CP1252 -> UTF-8 recovery first (cleanest when entire doc was mis-encoded).
+    let mut bytes = Vec::with_capacity(input.len());
+    let mut all_cp1252 = true;
+    for c in input.chars() {
+        if let Some(b) = char_to_cp1252(c) {
+            bytes.push(b);
+        } else {
+            all_cp1252 = false;
+            break;
+        }
+    }
+    if all_cp1252 {
+        if let Ok(decoded) = String::from_utf8(bytes) {
+            if decoded.len() < input.len() {
+                return decoded;
+            }
+        }
+    }
+
+    // Fallback: targeted replacements for mixed strings (e.g. valid UTF-8 alongside mojibake runs).
+    let mut out = input.to_string();
+    for (bad, good) in [
+        ("â€”", "—"),
+        ("â€“", "–"),
+        ("â€\"", "—"),
+        ("Ã—", "×"),
+        ("â†’", "→"),
+        ("â€¢", "•"),
+        ("â€™", "’"),
+        ("â€˜", "‘"),
+        ("â€œ", "“"),
+        ("â€\u{9d}", "”"),
+        ("â€¦", "…"),
+        ("âˆ’", "−"),
+        ("Î”", "Δ"),
+        ("Â·", "·"),
+        ("Â ", " "),
+    ] {
+        if out.contains(bad) {
+            out = out.replace(bad, good);
+        }
+    }
+    out
+}
+
+fn notes_i18n_cache_path(pkg_root: &Path, comp: &str, tag: &str, lang_code: &str) -> PathBuf {
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    pkg_root.join(format!(".notes_i18n_{comp}_{safe_tag}_{lang_code}.txt"))
+}
+
+fn split_md_prefix(line: &str) -> (&str, &str) {
+    for p in ["### ", "## ", "# ", "> ", "- ", "* ", "• "] {
+        if let Some(rest) = line.strip_prefix(p) {
+            return (p, rest);
+        }
+    }
+    ("", line)
+}
+
+async fn translate_chunk_mymemory(
+    client: &reqwest::Client,
+    text: &str,
+    tl: &str,
+) -> Option<String> {
+    let pair = format!("en|{tl}");
+    let resp = client
+        .get("https://api.mymemory.translated.net/get")
+        .query(&[("q", text), ("langpair", &pair)])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let j: serde_json::Value = resp.json().await.ok()?;
+    let status = j.get("responseStatus").and_then(|v| v.as_u64()).unwrap_or(200);
+    if status != 200 {
+        return None;
+    }
+    let translated = j
+        .get("responseData")
+        .and_then(|d| d.get("translatedText"))
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
+    if translated.is_empty() || translated.contains("MYMEMORY WARNING") {
+        return None;
+    }
+    Some(translated)
+}
+
+async fn translate_chunk_gtx(
+    client: &reqwest::Client,
+    text: &str,
+    tl: &str,
+) -> Option<String> {
+    let resp = client
+        .get("https://translate.googleapis.com/translate_a/single")
+        .header("User-Agent", "Mozilla/5.0")
+        .query(&[("client", "gtx"), ("sl", "en"), ("tl", tl), ("dt", "t"), ("q", text)])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let j: serde_json::Value = resp.json().await.ok()?;
+    let arr = j.get(0)?.as_array()?;
+    let mut out = String::new();
+    for seg in arr {
+        if let Some(part) = seg.get(0).and_then(|v| v.as_str()) {
+            out.push_str(part);
+        }
+    }
+    if out.trim().is_empty() { None } else { Some(out) }
+}
+
+pub fn load_cached_translated_notes(
+    pkg_root: &Path,
+    comp: &str,
+    tag: &str,
+    lang: crate::config::Language,
+) -> Option<String> {
+    if lang == crate::config::Language::En || tag.is_empty() {
+        return None;
+    }
+    let cache_path = notes_i18n_cache_path(pkg_root, comp, tag, lang.translate_code());
+    let cached = fs::read_to_string(&cache_path).ok()?;
+    if cached.trim().is_empty() {
+        None
+    } else {
+        Some(repair_mojibake(&cached))
+    }
+}
+
+/// Translates the visible portion of GitHub Release Notes (up to 28 displayable lines) into the
+/// target UI language by batching lines into <=430-byte chunks (5x fewer API requests & 5x faster),
+/// preserving Markdown prefixes (`# `, `## `, `### `, `- `, `> `) and caching cleanly on disk.
+pub async fn translate_release_notes(
+    client: &reqwest::Client,
+    comp: &str,
+    tag: &str,
+    body: &str,
+    lang: crate::config::Language,
+    pkg_root: &Path,
+) -> Option<String> {
+    if lang == crate::config::Language::En || tag.is_empty() || body.trim().is_empty() {
+        return None;
+    }
+    if let Some(cached) = load_cached_translated_notes(pkg_root, comp, tag, lang) {
+        return Some(cached);
+    }
+    let tl = lang.translate_code();
+    let cache_path = notes_i18n_cache_path(pkg_root, comp, tag, tl);
+
+    let clean = repair_mojibake(body);
+    let mut lines: Vec<(&str, String)> = Vec::new();
+    let mut in_code_fence = false;
+    for raw in clean.lines() {
+        if lines.len() >= 28 {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() || trimmed == "---" || trimmed == "***" {
+            continue;
+        }
+        if trimmed.starts_with('|') && trimmed.contains("---") {
+            continue;
+        }
+        if matches!(
+            trimmed,
+            "> [!NOTE]" | "> [!IMPORTANT]" | "> [!CAUTION]" | "> [!WARNING]" | "> [!TIP]"
+        ) {
+            continue;
+        }
+        let (prefix, rest) = split_md_prefix(trimmed);
+        let mut stripped = String::with_capacity(rest.len());
+        let mut rem = rest;
+        while let Some(ob) = rem.find('[') {
+            let before = &rem[..ob];
+            let is_img = before.ends_with('!');
+            if is_img {
+                stripped.push_str(&before[..before.len() - 1]);
+            } else {
+                stripped.push_str(before);
+            }
+            let after_ob = &rem[ob + 1..];
+            if let Some(cb) = after_ob.find("](") {
+                let label = &after_ob[..cb];
+                let after_lp = &after_ob[cb + 2..];
+                if let Some(cp) = after_lp.find(')') {
+                    if !is_img {
+                        stripped.push_str(label);
+                    }
+                    rem = &after_lp[cp + 1..];
+                    continue;
+                }
+            }
+            stripped.push('[');
+            rem = after_ob;
+        }
+        stripped.push_str(rem);
+        let stripped = stripped.replace("**", "").replace('`', "");
+        if !stripped.trim().is_empty() {
+            lines.push((prefix, stripped));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+
+    // Group lines into <= 430-byte batches joined by "\n" (5-6 requests instead of 28!)
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut cur_batch: Vec<usize> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for (idx, (_, content)) in lines.iter().enumerate() {
+        let add = content.len() + if cur_batch.is_empty() { 0 } else { 1 };
+        if !cur_batch.is_empty() && cur_bytes + add > 430 {
+            batches.push(std::mem::take(&mut cur_batch));
+            cur_bytes = 0;
+        }
+        cur_batch.push(idx);
+        cur_bytes += content.len() + 1;
+    }
+    if !cur_batch.is_empty() {
+        batches.push(cur_batch);
+    }
+
+    let mut translated_lines: Vec<String> = lines.iter().map(|(_, c)| c.clone()).collect();
+    let total_batches = batches.len();
+    let mut ok_batches = 0usize;
+
+    for batch in batches {
+        let joined: String = batch
+            .iter()
+            .map(|&i| lines[i].1.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tr = if joined.len() <= 450 {
+            match translate_chunk_mymemory(client, &joined, tl).await {
+                Some(t) => Some(t),
+                None => translate_chunk_gtx(client, &joined, tl).await,
+            }
+        } else {
+            // Single very long line (>450 bytes): split at sentence boundary
+            let mut parts = Vec::new();
+            let mut any_ok = false;
+            for chunk in joined.split(". ") {
+                let c = chunk.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                if c.len() <= 450 {
+                    if let Some(t) = translate_chunk_mymemory(client, c, tl).await {
+                        any_ok = true;
+                        parts.push(t);
+                        continue;
+                    }
+                }
+                parts.push(c.to_string());
+            }
+            if any_ok { Some(parts.join(". ")) } else { None }
+        };
+
+        if let Some(t) = tr {
+            let split: Vec<&str> = t.lines().collect();
+            if split.len() == batch.len() {
+                ok_batches += 1;
+                for (&orig_idx, tr_line) in batch.iter().zip(split.into_iter()) {
+                    translated_lines[orig_idx] = tr_line.trim().to_string();
+                }
+            } else if batch.len() == 1 {
+                ok_batches += 1;
+                translated_lines[batch[0]] = t.replace('\n', " ").trim().to_string();
+            } else {
+                // Line count shifted inside batch -> map sequentially without dropping lines
+                ok_batches += 1;
+                for (k, &orig_idx) in batch.iter().enumerate() {
+                    if let Some(tl_line) = split.get(k) {
+                        translated_lines[orig_idx] = tl_line.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    if ok_batches == 0 {
+        return None;
+    }
+
+    let out_lines: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (prefix, _))| format!("{prefix}{}", translated_lines[i]))
+        .collect();
+    let result = out_lines.join("\n");
+
+    // Only persist to disk when >= 80% of batches succeeded (never poison cache on partial 429!)
+    if ok_batches * 5 >= total_batches * 4 {
+        let _ = fs::create_dir_all(pkg_root);
+        let _ = fs::write(&cache_path, &result);
+    }
+    Some(result)
 }
 
 fn save_release_cache(
@@ -357,21 +715,17 @@ pub async fn fetch_latest_release(
         .get("prerelease")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    ri.title = j
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ri.latest_tag)
-        .to_string();
+    ri.title = repair_mojibake(
+        j.get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ri.latest_tag),
+    );
     ri.published_at = j
         .get("published_at")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    ri.body = j
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    ri.body = repair_mojibake(j.get("body").and_then(|v| v.as_str()).unwrap_or(""));
 
     if let Some(assets) = j.get("assets").and_then(|v| v.as_array()) {
         let mut fallback_zip: Option<(String, String, u64)> = None;
@@ -1780,5 +2134,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repair_mojibake_fixes_utf8_as_cp1252() {
+        let broken = "NoExcuse-FG v1.7.0 â€” Smooth Adaptive FG (1.0Ã—â€“6.0Ã—) â†’ 2Ã—â€“6Ã—";
+        assert_eq!(
+            repair_mojibake(broken),
+            "NoExcuse-FG v1.7.0 — Smooth Adaptive FG (1.0×–6.0×) → 2×–6×"
+        );
+        let clean = "NoExcuse-FG v1.7.0 — Smooth Adaptive FG (1.0×–6.0×)";
+        assert_eq!(repair_mojibake(clean), clean);
     }
 }

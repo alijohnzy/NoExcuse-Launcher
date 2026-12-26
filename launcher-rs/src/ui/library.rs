@@ -4,9 +4,9 @@ use crate::core::scanner::GameEntry;
 use crate::i18n::Strings;
 use crate::icons;
 use crate::theme::ResolvedTheme;
-use crate::widgets::ripple;
+use crate::widgets::{ripple, text};
 use iced::widget::{
-    button, column, container, horizontal_space, image as iced_image, row, scrollable, stack, text,
+    button, column, container, horizontal_space, image as iced_image, row, scrollable, stack,
     vertical_space, Column, Row,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Vector};
@@ -49,7 +49,7 @@ pub fn view_library_body<'a>(
     }
 
     let content: Element<'a, Message> = match app.settings.view_mode {
-        ViewMode::Grid => view_grid(app, &filtered, rt),
+        ViewMode::Grid => view_grid(app, &filtered, rt, s),
         ViewMode::List => view_list(app, &filtered, rt, s),
     };
 
@@ -73,6 +73,7 @@ fn view_grid<'a>(
     app: &'a LauncherApp,
     games: &[&'a GameEntry],
     rt: ResolvedTheme,
+    s: &'static Strings,
 ) -> Element<'a, Message> {
     // Responsive column count & 2:3 poster aspect ratio based on actual window width
     // (sidebar = 232px, horizontal padding = 22px * 2 = 44px, scrollbar margin ~ 8px)
@@ -94,7 +95,7 @@ fn view_grid<'a>(
     for chunk in games.chunks(cols) {
         let mut r = Row::new().spacing(gap).width(Length::Fill);
         for game in chunk {
-            let card = build_poster_card(app, game, rt, poster_h);
+            let card = build_poster_card(app, game, rt, s, poster_h);
             r = r.push(container(card).width(Length::FillPortion(1)));
         }
         // Pad incomplete final row so cards keep exact column width
@@ -111,6 +112,7 @@ fn build_poster_card<'a>(
     app: &'a LauncherApp,
     game: &'a GameEntry,
     rt: ResolvedTheme,
+    s: &'static Strings,
     poster_h: f32,
 ) -> Element<'a, Message> {
     let display_name = app.display_name_for(game);
@@ -191,6 +193,9 @@ fn build_poster_card<'a>(
     });
 
     let mut right_badges = Row::new().spacing(4).align_y(Alignment::Center);
+    if !game.mod_integrity_issues.is_empty() {
+        right_badges = right_badges.push(badge_chip(s.badge_repair, rt.warning));
+    }
     if is_fav {
         right_badges = right_badges.push(
             container(icons::star(rt.warning))

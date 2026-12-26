@@ -8,6 +8,37 @@ use iced::window;
 use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Size};
 use std::time::Instant;
 
+/// Re-export iced text types alongside our `Shaping::Advanced` default text constructor
+/// so CJK (Japanese/Chinese), Arabic shaping, and system font fallback work globally.
+pub mod text {
+    pub use iced::widget::text::*;
+}
+
+fn contains_rtl_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0590}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'
+        )
+    })
+}
+
+pub fn text<'a>(
+    content: impl iced::widget::text::IntoFragment<'a>,
+) -> iced::widget::Text<'a> {
+    let frag = content.into_fragment();
+    let normalized: std::borrow::Cow<'a, str> = if !frag.starts_with('\u{200E}') && contains_rtl_char(&frag) {
+        // iced 0.13 / cosmic-text aligns RTL paragraphs to the full layout max-width,
+        // causing Arabic button/row labels to shift right and overlap each other.
+        // Prepending U+200E (LRM) keeps base layout LTR while HarfBuzz still shapes
+        // Arabic letters right-to-left and connected inside their own bounds.
+        std::borrow::Cow::Owned(format!("\u{200E}{frag}"))
+    } else {
+        frag
+    };
+    iced::widget::text(normalized).shaping(iced::widget::text::Shaping::Advanced)
+}
+
 /// Duration of the white water-ripple press wave inside a button.
 const RIPPLE_DURATION: f32 = 0.28;
 
