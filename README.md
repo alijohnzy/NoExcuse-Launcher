@@ -7,6 +7,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-launcher?label=Latest%20Release&color=ff4ca6)](https://github.com/versodv/noexcuse-launcher/releases/latest)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](README.md#license)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6)](README.md)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
 > [!IMPORTANT]
