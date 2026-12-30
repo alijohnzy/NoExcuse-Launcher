@@ -22,10 +22,10 @@
 
 Instead of manually copying DLLs, editing `.ini` files, or tracking GitHub updates game by game, **NoExcuse Launcher** brings everything into one lightweight native Rust (`iced` + DX12) desktop app — with **zero WebView2 dependency**:
 
-- **Finds your games automatically** across Steam, Epic Games, GOG, Xbox/Game Pass, EA, Ubisoft, and any custom folders you add.
+- **Finds your games automatically** across Steam, Epic Games, GOG, Xbox/Game Pass, EA App, Ubisoft, Battle.net, Amazon Games, Heroic, Playnite, external drives, and any custom folders or manual games you add — with multi-DLL ambiguity detection.
 - **One-click install & update** — downloads the latest releases from GitHub (with **Stable** and **Pre-Release** channels), verifies downloads with SHA-256, and backs up original game files safely.
-- **Standalone or OptiScaler v10+ Plugin:** Automatically detects OptiScaler-enabled games (including DLSS-only titles) and lets you toggle between **Standalone** and **OptiScaler Plugin** install modes per game.
-- **Clean uninstall anytime** — restores your game's original files in one click.
+- **No FSR 3.1 Required — Built-In OptiScaler v10 Bootstrap *(Experimental)*:** Native FSR 3.1 games install directly in **Standalone** mode (with an optional one-click `OptiScaler v10` button). For DX12 games without native FSR 3.1 that ship **DLSS, DLSS-G, XeSS, or FSR 2/3**, the launcher can download OptiScaler v10 on demand, install it with a conflict-free proxy (`dxgi.dll` → `winmm.dll` → `version.dll` → `dbghelp.dll`), auto-configure `OptiScaler.ini` for NoExcuse-FG/SR, and uninstall cleanly. *(Experimental — per-game quirks or issues may occur.)*
+- **Clean uninstall anytime** — restores your game's original files (or cleanly removes Launcher-managed OptiScaler v10) in one click.
 
 ---
 
@@ -40,13 +40,13 @@ Instead of manually copying DLLs, editing `.ini` files, or tracking GitHub updat
 ## Key Features
 
 ### Game & Mod Management
-- **Visual Settings Editor:** Configure **Adaptive FG (`1.0×–6.0×`)** or fixed **`2×–6×`**, **QueueCut** (`Auto / Conservative / Aggressive / Off`), VRR cap, target FPS, `UpgradeFsr31`, RDNA 2 speed profiles, **SR Mode** (`FSR4+ / FSR4- / FSR4- Lite`), and **RCAS** sharpness without manually editing `.ini` files.
+- **Visual Settings Editor:** Configure **Adaptive FG (`1.0×–6.0×`)** or fixed **`2×–6×`**, **QueueCut** (`Auto / Conservative / Aggressive / Off`), **Target Base FPS**, VRR cap, target FPS, `UpgradeFsr31`, RDNA 2 speed profiles, **SR Mode** (`FSR4+ / FSR4- / FSR4- Lite`), **RCAS** sharpness, and **Overlay / FPS Counter hotkeys** (`MenuKey` / `FpsCounterKey` synced to both FG & SR `.ini`) without manually editing `.ini` files.
 - **Stable & Pre-Release Channels:** Switch between `Stable` and `Pre-Release` builds for NoExcuse-FG, NoExcuse-SR, and the Launcher right from the Updates bar.
 - **Update All & Self-Update:** Keep every modded game and the launcher itself up to date in one click, with ETag caching so GitHub checks stay fast.
 - **Protected Folders Supported:** Prompts for Windows permission (UAC) only when a game lives in a protected folder like `Program Files`.
 
 ### Personalization & Convenience
-- **12 Built-In Themes + Bidirectional Overlay Sync:** Customize the launcher with 12 themes (`Vice Sunset`, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Crimson`, `Light`, `Sakura`, `Aurora`, `Emerald`, `Amber`) and sync them automatically with the in-game `[Home]` overlay. Supports **Turkish / English**.
+- **12 Built-In Themes + Bidirectional Overlay Sync & 10 Languages:** Customize the launcher with 12 themes (`Vice Sunset`, `Fluent`, `Tactical`, `Minimal`, `Compact`, `Classic`, `Crimson`, `Light`, `Sakura`, `Aurora`, `Emerald`, `Amber`) and sync them automatically with the in-game `[Home]` overlay. Automatically detects your Windows system language across **10 languages** (`TR / EN / DE / FR / ES / IT / RU / AR [RTL] / JA / ZH`, falling back to `EN`).
 - **Per-Game Customization:** Pin favorites, hide games, rename titles, set custom `.exe` / launch arguments, and pick your own poster or hero banner artwork.
 - **Desktop Integration:** Remembers window size & position, minimizes to the **System Tray**, optional **Start with Windows**, and quick shortcuts (`Ctrl+F` search, `F5` rescan, `Esc` close).
 
@@ -60,7 +60,7 @@ Instead of manually copying DLLs, editing `.ini` files, or tracking GitHub updat
 ## Requirements & Hardware Support
 
 - **OS:** Windows 10 or Windows 11 (64-bit) — no Edge WebView2 required.
-- **Games:** **DirectX 12** games with native **AMD FSR 3.1+** work directly in Standalone mode (enable **FSR Frame Generation** and/or **FSR Upscaling** in-game). DLSS-only or legacy FSR 3.0 games work in DX12 via **OptiScaler v10+**.
+- **Games:** **DirectX 12** games with native **AMD FSR 3.1+** work directly in Standalone mode (enable **FSR Frame Generation** and/or **FSR Upscaling** in-game). **Native FSR 3.1 is no longer required:** DX12 games that ship **DLSS, DLSS-G, XeSS, or FSR 2/3** can now be tried via the launcher's built-in one-click **OptiScaler v10** installer *(experimental — some games may require tweaking or have issues)*.
 - **Official AMD FSR DLLs:** No AMD binaries or shaders are distributed. First-time setup automatically locates your local official AMD FSR DLLs (or helps download the official AMD FidelityFX SDK) and builds shared local caches once:
   - **NoExcuse-FG:** No shader build needed on RDNA 4 (native FP8). Built once on RDNA 3/3.5 & RDNA 2 into `%LOCALAPPDATA%\RDNA3-MLFG\`.
   - **NoExcuse-SR:** Builds 528 shared shaders once on RDNA 3 & RDNA 2 into `%LOCALAPPDATA%\FSR412_RDNA3_Opt\`. Automatically skipped on RDNA 4.
