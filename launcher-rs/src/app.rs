@@ -259,6 +259,7 @@ pub enum Message {
     GamesScanned(Vec<GameEntry>),
     CoverResolved(String, Option<PathBuf>, Option<PathBuf>),
     CheckUpdates,
+    ToggleReleaseNotes(String),
     ReleasesFetched(Box<(ReleaseInfo, ReleaseInfo, ReleaseInfo)>),
     ReleaseNotesTranslated {
         comp: String,
@@ -397,6 +398,7 @@ pub struct LauncherApp {
     pub rel_fg: ReleaseInfo,
     pub rel_sr: ReleaseInfo,
     pub rel_launcher: ReleaseInfo,
+    pub expanded_notes: std::collections::HashSet<String>,
     pub translated_notes: HashMap<(String, String, String), String>,
     pub lang_gen: u64,
 
@@ -527,6 +529,7 @@ impl LauncherApp {
             rel_fg,
             rel_sr,
             rel_launcher,
+            expanded_notes: std::collections::HashSet::new(),
             translated_notes: HashMap::new(),
             lang_gen: 0,
             selected_game_id: None,
@@ -1351,6 +1354,12 @@ impl LauncherApp {
                     if let Some(g) = self.games.iter_mut().find(|x| x.id == game_id) {
                         g.hero_path = Some(hp);
                     }
+                }
+                Task::none()
+            }
+            Message::ToggleReleaseNotes(comp) => {
+                if !self.expanded_notes.remove(&comp) {
+                    self.expanded_notes.insert(comp);
                 }
                 Task::none()
             }

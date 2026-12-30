@@ -5,7 +5,7 @@ use crate::i18n::Strings;
 use crate::icons;
 use crate::theme::ResolvedTheme;
 use crate::widgets::{ripple, text};
-use iced::widget::{button, column, container, horizontal_space, row, scrollable, Column};
+use iced::widget::{button, column, container, horizontal_space, mouse_area, row, scrollable, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 /// Modern Updates view with:
@@ -135,6 +135,7 @@ pub fn view_updates<'a>(
             "2×–6× / Auto ML Frame Generation",
             &app.rel_fg,
             translated_for("fg", &app.rel_fg),
+            app.expanded_notes.contains("fg"),
             is_rtl,
             rt,
             s,
@@ -148,6 +149,7 @@ pub fn view_updates<'a>(
             "FSR4+ / FSR4− / FSR4− Lite Super Resolution",
             &app.rel_sr,
             translated_for("sr", &app.rel_sr),
+            app.expanded_notes.contains("sr"),
             is_rtl,
             rt,
             s,
@@ -161,6 +163,7 @@ pub fn view_updates<'a>(
             "Native Rust Desktop App",
             &app.rel_launcher,
             translated_for("launcher", &app.rel_launcher),
+            app.expanded_notes.contains("launcher"),
             is_rtl,
             rt,
             s,
@@ -276,6 +279,7 @@ fn release_card<'a>(
     subtitle: &'static str,
     ri: &'a ReleaseInfo,
     translated_body: Option<&'a str>,
+    expanded: bool,
     is_rtl: bool,
     rt: ResolvedTheme,
     s: &'static Strings,
@@ -402,12 +406,25 @@ fn release_card<'a>(
         );
     }
 
-    let mut header = row![
-        column![
+    let has_notes = translated_body.is_some() || !ri.body.trim().is_empty();
+    let title_block: Element<'a, Message> = {
+        let col = column![
             title_row,
             text(subtitle).size(12).color(rt.text_muted),
         ]
-        .spacing(3),
+        .spacing(3);
+        if let (Some(comp), true) = (comp_key, has_notes) {
+            mouse_area(col)
+                .on_press(Message::ToggleReleaseNotes(comp.to_string()))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .into()
+        } else {
+            col.into()
+        }
+    };
+
+    let mut header = row![
+        title_block,
         horizontal_space(),
         status_pill,
     ]
@@ -442,14 +459,34 @@ fn release_card<'a>(
         }
     }
 
+    if let Some(comp) = comp_key {
+        if has_notes {
+            let chev = if expanded {
+                icons::chevron_up(rt.text_muted)
+            } else {
+                icons::chevron_down(rt.text_muted)
+            };
+            header = header.push(ripple(
+                button(chev)
+                    .padding([6, 8])
+                    .style(move |_, st| rt.secondary_button(st))
+                    .on_press(Message::ToggleReleaseNotes(comp.to_string())),
+                8.0,
+                rt.preset.is_light,
+            ));
+        }
+    }
+
     let mut card_col = column![header].spacing(12);
 
     if let Some(ref err) = ri.error {
         card_col = card_col.push(text(err.as_str()).size(12).color(rt.warning));
-    } else if let Some(tr_body) = translated_body {
-        card_col = card_col.push(render_markdown_notes(tr_body, is_rtl, rt));
-    } else if !ri.body.trim().is_empty() {
-        card_col = card_col.push(render_markdown_notes(&ri.body, false, rt));
+    } else if expanded {
+        if let Some(tr_body) = translated_body {
+            card_col = card_col.push(render_markdown_notes(tr_body, is_rtl, rt));
+        } else if !ri.body.trim().is_empty() {
+            card_col = card_col.push(render_markdown_notes(&ri.body, false, rt));
+        }
     }
 
     container(card_col)
