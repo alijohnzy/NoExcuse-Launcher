@@ -100,11 +100,42 @@ impl Language {
             Language::Zh => "zh-CN",
         }
     }
+    pub fn from_win32_lang_id(lang_id: u16) -> Self {
+        match lang_id & 0x03FF {
+            0x1F => Language::Tr, // Turkish
+            0x09 => Language::En, // English
+            0x07 => Language::De, // German
+            0x0C => Language::Fr, // French
+            0x0A => Language::Es, // Spanish
+            0x10 => Language::It, // Italian
+            0x19 => Language::Ru, // Russian
+            0x01 => Language::Ar, // Arabic
+            0x11 => Language::Ja, // Japanese
+            0x04 => Language::Zh, // Chinese
+            _ => Language::En,    // Fallback to English for unsupported locales
+        }
+    }
+
+    pub fn detect_system() -> Self {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            let lang_id = unsafe { GetUserDefaultUILanguage() };
+            Self::from_win32_lang_id(lang_id)
+        }
+        #[cfg(not(windows))]
+        {
+            Language::En
+        }
+    }
 }
 
 impl Default for Language {
     fn default() -> Self {
-        Self::Tr
+        Self::detect_system()
     }
 }
 
@@ -728,5 +759,21 @@ mod tests {
         assert!(new_txt.len() < 1024);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_language_maps_supported_locales_and_falls_back_to_english() {
+        assert_eq!(Language::from_win32_lang_id(0x041F), Language::Tr); // tr-TR
+        assert_eq!(Language::from_win32_lang_id(0x0409), Language::En); // en-US
+        assert_eq!(Language::from_win32_lang_id(0x0407), Language::De); // de-DE
+        assert_eq!(Language::from_win32_lang_id(0x040C), Language::Fr); // fr-FR
+        assert_eq!(Language::from_win32_lang_id(0x0C0A), Language::Es); // es-ES
+        assert_eq!(Language::from_win32_lang_id(0x0410), Language::It); // it-IT
+        assert_eq!(Language::from_win32_lang_id(0x0419), Language::Ru); // ru-RU
+        assert_eq!(Language::from_win32_lang_id(0x0401), Language::Ar); // ar-SA
+        assert_eq!(Language::from_win32_lang_id(0x0411), Language::Ja); // ja-JP
+        assert_eq!(Language::from_win32_lang_id(0x0804), Language::Zh); // zh-CN
+        assert_eq!(Language::from_win32_lang_id(0x0415), Language::En); // pl-PL -> EN fallback
+        assert_eq!(Language::from_win32_lang_id(0x0412), Language::En); // ko-KR -> EN fallback
     }
 }

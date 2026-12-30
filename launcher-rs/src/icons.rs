@@ -1,7 +1,7 @@
 use iced::widget::svg::{self, Handle, Svg};
 use iced::Color;
 
-const SVG_WIN_MIN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><line x1="1.5" y1="6" x2="10.5" y2="6" stroke="white" stroke-width="1.25" stroke-linecap="round"/></svg>"#;
+const SVG_WIN_MIN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><rect x="1" y="5" width="10" height="2" rx="0.8" fill="white"/></svg>"#;
 const SVG_WIN_MAX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1.2" fill="none" stroke="white" stroke-width="1.2"/></svg>"#;
 const SVG_WIN_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M2.2 2.2l7.6 7.6M9.8 2.2l-7.6 7.6" stroke="white" stroke-width="1.3" stroke-linecap="round"/></svg>"#;
 
@@ -41,7 +41,7 @@ fn make_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> Svg<'a> {
 }
 
 pub fn win_min<'a>(color: Color) -> Svg<'a> {
-    make_svg(SVG_WIN_MIN, 11.0, color)
+    make_svg(SVG_WIN_MIN, 12.0, color)
 }
 pub fn win_max<'a>(color: Color) -> Svg<'a> {
     make_svg(SVG_WIN_MAX, 11.0, color)
