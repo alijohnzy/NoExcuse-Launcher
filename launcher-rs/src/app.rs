@@ -674,6 +674,9 @@ impl LauncherApp {
             ("sr", &self.rel_sr),
             ("launcher", &self.rel_launcher),
         ] {
+            if !self.expanded_notes.contains(comp) {
+                continue;
+            }
             if ri.latest_tag.is_empty() || ri.body.trim().is_empty() {
                 continue;
             }
@@ -1360,6 +1363,7 @@ impl LauncherApp {
             Message::ToggleReleaseNotes(comp) => {
                 if !self.expanded_notes.remove(&comp) {
                     self.expanded_notes.insert(comp);
+                    return self.trigger_release_note_translations();
                 }
                 Task::none()
             }

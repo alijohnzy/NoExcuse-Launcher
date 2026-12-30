@@ -412,7 +412,7 @@ pub async fn translate_release_notes(
         return None;
     }
 
-    // Group lines into <= 430-byte batches joined by "\n" (5-6 requests instead of 28!)
+    // Group lines into <= 430-byte batches joined by "\n" (compatible with both GTX and MyMemory)
     let mut batches: Vec<Vec<usize>> = Vec::new();
     let mut cur_batch: Vec<usize> = Vec::new();
     let mut cur_bytes = 0usize;
@@ -439,30 +439,29 @@ pub async fn translate_release_notes(
             .map(|&i| lines[i].1.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let tr = if joined.len() <= 450 {
-            match translate_chunk_mymemory(client, &joined, tl).await {
-                Some(t) => Some(t),
-                None => translate_chunk_gtx(client, &joined, tl).await,
-            }
-        } else {
-            // Single very long line (>450 bytes): split at sentence boundary
-            let mut parts = Vec::new();
-            let mut any_ok = false;
-            for chunk in joined.split(". ") {
-                let c = chunk.trim();
-                if c.is_empty() {
-                    continue;
-                }
-                if c.len() <= 450 {
-                    if let Some(t) = translate_chunk_mymemory(client, c, tl).await {
-                        any_ok = true;
-                        parts.push(t);
+        let tr = match translate_chunk_gtx(client, &joined, tl).await {
+            Some(t) => Some(t),
+            None if joined.len() <= 450 => translate_chunk_mymemory(client, &joined, tl).await,
+            None => {
+                // Single very long line (>450 bytes) when GTX is rate-limited: split per sentence
+                let mut parts = Vec::new();
+                let mut any_ok = false;
+                for chunk in joined.split(". ") {
+                    let c = chunk.trim();
+                    if c.is_empty() {
                         continue;
                     }
+                    if c.len() <= 450 {
+                        if let Some(t) = translate_chunk_mymemory(client, c, tl).await {
+                            any_ok = true;
+                            parts.push(t);
+                            continue;
+                        }
+                    }
+                    parts.push(c.to_string());
                 }
-                parts.push(c.to_string());
+                if any_ok { Some(parts.join(". ")) } else { None }
             }
-            if any_ok { Some(parts.join(". ")) } else { None }
         };
 
         if let Some(t) = tr {
