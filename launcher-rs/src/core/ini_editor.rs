@@ -10,6 +10,14 @@ fn default_queue_cut() -> String {
     "Auto".into()
 }
 
+fn default_menu_key() -> String {
+    "Home".into()
+}
+
+fn default_fps_key() -> String {
+    "PageUp".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FgConfig {
@@ -104,6 +112,10 @@ pub fn normalize_fg_mode(raw: &str) -> String {
 pub struct SrConfig {
     pub mode: String,      // "FSR4+", "FSR4-", "FSR4- Lite"
     pub sharpness: String, // "Auto", "0.00".."1.00"
+    #[serde(default = "default_menu_key")]
+    pub menu_key: String,
+    #[serde(default = "default_fps_key")]
+    pub fps_counter_key: String,
 }
 
 impl Default for SrConfig {
@@ -111,7 +123,31 @@ impl Default for SrConfig {
         Self {
             mode: "FSR4+".into(),
             sharpness: "Auto".into(),
+            menu_key: "Home".into(),
+            fps_counter_key: "PageUp".into(),
         }
+    }
+}
+
+pub fn normalize_hotkey(raw: &str, default_val: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return default_val.to_string();
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "home" => "Home".into(),
+        "insert" | "ins" => "Insert".into(),
+        "end" => "End".into(),
+        "delete" | "del" => "Delete".into(),
+        "pageup" | "pgup" | "prior" => "PageUp".into(),
+        "pagedown" | "pgdn" | "next" => "PageDown".into(),
+        "off" | "none" | "disabled" | "0" => "Off".into(),
+        "f8" => "F8".into(),
+        "f9" => "F9".into(),
+        "f10" => "F10".into(),
+        "f11" => "F11".into(),
+        "f12" => "F12".into(),
+        _ => t.to_string(),
     }
 }
 
@@ -418,11 +454,16 @@ pub fn load_game_configs_for_mode(dll_dir: &Path, opti_mode: bool) -> (FgConfig,
         telemetry: parse_bool("Telemetry", "1"),
         block_input: parse_bool("BlockInputInMenu", "1"),
         disable_hudless,
-        menu_key: read_ini_value(&fg_ini, "Settings", "MenuKey", "Home"),
+        menu_key: normalize_hotkey(&read_ini_value(&fg_ini, "Settings", "MenuKey", "Home"), "Home"),
         fps_counter: parse_bool("FpsCounter", "0"),
-        fps_counter_key: read_ini_value(&fg_ini, "Settings", "FpsCounterKey", "PageUp"),
+        fps_counter_key: normalize_hotkey(
+            &read_ini_value(&fg_ini, "Settings", "FpsCounterKey", "PageUp"),
+            "PageUp",
+        ),
     };
 
+    let sr_menu_raw = read_ini_value(&sr_ini, "NoExcuseSR", "MenuKey", "");
+    let sr_fps_raw = read_ini_value(&sr_ini, "NoExcuseSR", "FpsCounterKey", "");
     let sr = SrConfig {
         mode: normalize_sr_mode(&read_ini_value(&sr_ini, "NoExcuseSR", "Mode", "FSR4+")),
         sharpness: normalize_sr_sharpness(&read_ini_value(
@@ -431,6 +472,16 @@ pub fn load_game_configs_for_mode(dll_dir: &Path, opti_mode: bool) -> (FgConfig,
             "Sharpness",
             "Auto",
         )),
+        menu_key: if sr_menu_raw.is_empty() {
+            fg.menu_key.clone()
+        } else {
+            normalize_hotkey(&sr_menu_raw, "Home")
+        },
+        fps_counter_key: if sr_fps_raw.is_empty() {
+            fg.fps_counter_key.clone()
+        } else {
+            normalize_hotkey(&sr_fps_raw, "PageUp")
+        },
     };
 
     (fg, sr)
@@ -480,9 +531,9 @@ pub fn save_fg_config_for_mode(
         ("Telemetry", b(fg.telemetry)),
         ("BlockInputInMenu", b(fg.block_input)),
         ("DisableHudless", fg.disable_hudless.clamp(0, 2).to_string()),
-        ("MenuKey", fg.menu_key.clone()),
+        ("MenuKey", normalize_hotkey(&fg.menu_key, "Home")),
         ("FpsCounter", b(fg.fps_counter)),
-        ("FpsCounterKey", fg.fps_counter_key.clone()),
+        ("FpsCounterKey", normalize_hotkey(&fg.fps_counter_key, "PageUp")),
     ];
     if opti_mode {
         let opti_dirs = opti_fg_ini_dirs(dll_dir);
@@ -510,6 +561,8 @@ pub fn save_sr_config_for_mode(
     let kvs: Vec<(&str, String)> = vec![
         ("Mode", normalize_sr_mode(&sr.mode)),
         ("Sharpness", normalize_sr_sharpness(&sr.sharpness)),
+        ("MenuKey", normalize_hotkey(&sr.menu_key, "Home")),
+        ("FpsCounterKey", normalize_hotkey(&sr.fps_counter_key, "PageUp")),
     ];
     if opti_mode {
         if let Some(d) = opti_sr_ini_dir(dll_dir) {
@@ -741,11 +794,15 @@ mod tests {
         let fg = FgConfig {
             mode: "4x".into(),
             multiplier: 4,
+            menu_key: "Insert".into(),
+            fps_counter_key: "PageDown".into(),
             ..FgConfig::default()
         };
         let sr = SrConfig {
             mode: "FSR4-".into(),
             sharpness: "0.40".into(),
+            menu_key: "Insert".into(),
+            fps_counter_key: "PageDown".into(),
         };
         save_fg_config_for_mode(&dir, &fg, true).unwrap();
         save_sr_config_for_mode(&dir, &sr, true).unwrap();
@@ -759,8 +816,12 @@ mod tests {
         let (loaded_fg, loaded_sr) = load_game_configs_for_mode(&dir, true);
         assert_eq!(loaded_fg.mode, "4x");
         assert_eq!(loaded_fg.multiplier, 4);
+        assert_eq!(loaded_fg.menu_key, "Insert");
+        assert_eq!(loaded_fg.fps_counter_key, "PageDown");
         assert_eq!(loaded_sr.mode, "FSR4-");
         assert_eq!(loaded_sr.sharpness, "0.40");
+        assert_eq!(loaded_sr.menu_key, "Insert");
+        assert_eq!(loaded_sr.fps_counter_key, "PageDown");
 
         let _ = fs::remove_dir_all(&dir);
     }

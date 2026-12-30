@@ -1,6 +1,6 @@
 use crate::config::{AppPaths, AppSettings};
 use crate::core::scanner::{compare_semver, is_excluded_path, GameEntry};
-use crate::core::updater::find_best_cached_package;
+use crate::core::updater::{find_best_cached_optiscaler, find_best_cached_package};
 use crate::gpu::GpuInfo;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -201,6 +201,36 @@ pub fn clear_cache_target(paths: &AppPaths, target: CacheTarget) -> Result<Cache
                 for (tag, p) in entries {
                     if !best_tag.is_empty() && tag != best_tag {
                         rm_dir(&p, &mut errors);
+                    }
+                }
+            }
+            // Prune old cached OptiScaler v10 versions (keep latest tag only)
+            let opti_dir = paths.packages_dir.join("optiscaler");
+            let best_opti = find_best_cached_optiscaler(&paths.packages_dir)
+                .map(|(tag, _)| tag)
+                .unwrap_or_default();
+            if let Ok(rd) = fs::read_dir(&opti_dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if is_excluded_path(&p) {
+                        continue;
+                    }
+                    if p.is_file() {
+                        let is_arch = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("7z") || s.eq_ignore_ascii_case("zip"))
+                            .unwrap_or(false);
+                        if is_arch {
+                            rm_file(&p, &mut errors);
+                        }
+                        continue;
+                    }
+                    if p.is_dir() {
+                        let tag = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if !best_opti.is_empty() && tag != best_opti {
+                            rm_dir(&p, &mut errors);
+                        }
                     }
                 }
             }

@@ -415,7 +415,7 @@ pub fn view_game_drawer<'a>(
     }
 
     // Mod Management Section (FG + SR selection & Install/Update + Uninstall)
-    let opti_mode = app.drawer_optiscaler_mode && game.has_optiscaler;
+    let opti_mode = game.has_optiscaler && (game.optiscaler_managed || app.drawer_optiscaler_mode);
     let confirmed_dir = app.settings.game_override_str(&game.id, "confirmedDllDir");
     let target_confirmed = game.is_target_confirmed(confirmed_dir.as_deref());
     let can_auto_install = game.can_auto_install(opti_mode, confirmed_dir.as_deref());
@@ -510,7 +510,8 @@ pub fn view_game_drawer<'a>(
         );
     }
 
-    if game.layout == "dlssg_only" || game.layout == "manual_unready" {
+    let can_bootstrap_opti = game.can_bootstrap_optiscaler(confirmed_dir.as_deref());
+    if game.layout == "manual_unready" || (game.layout == "dlssg_only" && !can_bootstrap_opti) {
         let (warn_title, warn_txt) = if game.layout == "dlssg_only" {
             (s.drawer_dlssg_only_title, s.drawer_dlssg_only_warn)
         } else {
@@ -546,7 +547,12 @@ pub fn view_game_drawer<'a>(
         );
     }
 
-    if game.dll_dir_ambiguous || game.candidate_dll_dirs.len() > 1 {
+    let installable_cands: Vec<_> = game
+        .candidate_dll_dirs
+        .iter()
+        .filter(|c| c.kind_rank >= 2)
+        .collect();
+    if game.dll_dir_ambiguous || installable_cands.len() > 1 {
         let needs_confirm = !target_confirmed;
         let tint = if needs_confirm { rt.warning } else { rt.accent };
         let mut picker_col = column![
@@ -574,7 +580,7 @@ pub fn view_game_drawer<'a>(
         .spacing(6);
 
         let root_prefix = format!("{}\\", game.root_dir.trim_end_matches('\\'));
-        for cand in &game.candidate_dll_dirs {
+        for cand in &installable_cands {
             let is_selected = cand.path.eq_ignore_ascii_case(&game.dll_dir) && target_confirmed;
             let rel = if cand
                 .path
@@ -587,10 +593,17 @@ pub fn view_game_drawer<'a>(
             } else {
                 cand.path.as_str()
             };
+            let short_layout = match cand.layout.as_str() {
+                "modular" => "FSR 3.1",
+                "monolithic" => "MONO",
+                "loader" => "LOADER",
+                "optiscaler" => "OPTI",
+                _ => "DLL",
+            };
             let tag = if cand.has_real_exe {
-                format!("{} • EXE", cand.layout.to_ascii_uppercase())
+                format!("{short_layout} • EXE")
             } else {
-                cand.layout.to_ascii_uppercase()
+                short_layout.to_string()
             };
             let gid = game.id.clone();
             let cpath = cand.path.clone();
@@ -598,16 +611,18 @@ pub fn view_game_drawer<'a>(
                 row![
                     text(rel)
                         .size(11)
-                        .color(if is_selected { Color::WHITE } else { rt.text_primary }),
-                    horizontal_space(),
+                        .color(if is_selected { Color::WHITE } else { rt.text_primary })
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::Word),
                     text(tag)
                         .size(10)
-                        .color(if is_selected { Color::WHITE } else { rt.text_muted }),
+                        .color(if is_selected { Color::WHITE } else { rt.text_muted })
+                        .wrapping(text::Wrapping::None),
                 ]
-                .spacing(8)
+                .spacing(10)
                 .align_y(Alignment::Center),
             )
-            .padding([6, 10])
+            .padding([7, 10])
             .width(Length::Fill)
             .style(move |_, st| {
                 if is_selected {
@@ -625,20 +640,18 @@ pub fn view_game_drawer<'a>(
             container(picker_col)
                 .padding(12)
                 .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(Color { a: 0.13, ..tint })),
-                    border: Border {
-                        color: Color { a: 0.50, ..tint },
-                        width: 1.0,
-                        radius: 10.0.into(),
-                    },
-                    ..Default::default()
+                .style(move |_| {
+                    let mut st = rt.drawer_inner_card_style();
+                    if needs_confirm {
+                        st.border.color = Color { a: 0.55, ..rt.warning };
+                    }
+                    st
                 }),
         );
     }
 
-    if game.has_optiscaler {
-        let can_standalone = game.layout != "optiscaler";
+    if game.has_optiscaler && !game.optiscaler_managed {
+        let can_standalone = matches!(game.layout.as_str(), "modular" | "monolithic" | "loader");
         let mut std_btn = button(text("Standalone").size(11))
             .padding([5, 10])
             .style(move |_, st| {
@@ -812,13 +825,117 @@ pub fn view_game_drawer<'a>(
         );
     }
 
-    mod_col = mod_col.push(
-        row![
+    if !game.has_optiscaler && can_bootstrap_opti {
+        let can_boot = !job_busy
+            && (app.drawer_want_fg || app.drawer_want_sr)
+            && (!game.anti_cheat_detected || ac_confirmed);
+        let mut boot_btn = button(
+            row![
+                icons::download(rt.text_primary),
+                text(s.drawer_opti_bootstrap_btn)
+                    .size(13)
+                    .color(rt.text_primary),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 16])
+        .style(move |_, st| rt.secondary_button(st));
+        if can_boot {
+            boot_btn =
+                boot_btn.on_press(Message::BootstrapOptiScalerAndInstall(game.id.clone()));
+        }
+
+        let inputs_str = if game.upscaler_inputs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}: {}",
+                s.drawer_opti_inputs_label,
+                game.upscaler_inputs.join(" • ")
+            )
+        };
+        let mut info_col = column![
+            text(s.drawer_opti_bootstrap_desc)
+                .size(11)
+                .color(rt.text_muted)
+                .wrapping(text::Wrapping::Word),
+        ]
+        .spacing(4);
+        if !inputs_str.is_empty() {
+            info_col = info_col.push(text(inputs_str).size(11).color(rt.accent));
+        }
+
+        mod_col = mod_col
+            .push(info_col)
+            .push(ripple(boot_btn, 10.0, rt.preset.is_light));
+    } else {
+        let mut btn_row = row![
             ripple(install_btn_raw, 10.0, rt.preset.is_light),
             ripple(uninstall_btn_raw, 10.0, rt.preset.is_light),
         ]
-        .spacing(10),
-    );
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if game.can_optional_optiscaler(confirmed_dir.as_deref()) {
+            let can_opt = !job_busy
+                && (app.drawer_want_fg || app.drawer_want_sr)
+                && (!game.anti_cheat_detected || ac_confirmed);
+            let mut opt_btn = button(
+                row![
+                    icons::download(rt.text_muted),
+                    text("OptiScaler v10")
+                        .size(11)
+                        .color(rt.text_muted),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([9, 11])
+            .style(move |_, st| rt.secondary_button(st));
+            if can_opt {
+                opt_btn =
+                    opt_btn.on_press(Message::BootstrapOptiScalerAndInstall(game.id.clone()));
+            }
+            btn_row = btn_row
+                .push(horizontal_space())
+                .push(ripple(opt_btn, 10.0, rt.preset.is_light));
+        }
+
+        mod_col = mod_col.push(btn_row);
+    }
+
+    if game.has_optiscaler && game.optiscaler_managed {
+        let mut rm_opti_btn = button(
+            row![
+                icons::trash(rt.danger),
+                text(s.drawer_opti_remove_btn).size(12).color(rt.danger),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 12])
+        .style(move |_, st| rt.secondary_button(st));
+        if !job_busy {
+            rm_opti_btn =
+                rm_opti_btn.on_press(Message::UninstallOptiScalerBootstrap(game.id.clone()));
+        }
+        let proxy_note = if game.optiscaler_proxy_dll.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", game.optiscaler_proxy_dll)
+        };
+        mod_col = mod_col.push(
+            row![
+                ripple(rm_opti_btn, 8.0, rt.preset.is_light),
+                text(format!("{}{proxy_note}", s.drawer_opti_managed_badge))
+                    .size(11)
+                    .color(rt.text_muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
 
     if game.fg_installed || game.sr_installed || game.opti_fg_installed || game.opti_sr_installed {
         let mut hint = s.drawer_hotkeys_hint.to_string();
@@ -1014,6 +1131,22 @@ pub fn view_game_drawer<'a>(
         .spacing(5);
         cfg_col = cfg_col.push(qc_block);
 
+        let base_fps_row = row![
+            text(s.drawer_base_fps_label).size(12).color(rt.text_muted),
+            horizontal_space(),
+            step_btn("-10", Message::DrawerSetTargetBaseFps(fg_cfg.target_base_fps - 10)),
+            text_input("0", &app.drawer_target_base_fps_text)
+                .on_input(Message::DrawerSetTargetBaseFpsText)
+                .padding([5, 8])
+                .size(12)
+                .width(Length::Fixed(62.0))
+                .style(move |_, st| rt.text_input_style(st)),
+            step_btn("+10", Message::DrawerSetTargetBaseFps(fg_cfg.target_base_fps + 10)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        cfg_col = cfg_col.push(base_fps_row);
+
         cfg_col = cfg_col.push(
             column![
                 text("Super Resolution Mode").size(11).color(rt.text_muted),
@@ -1021,6 +1154,35 @@ pub fn view_game_drawer<'a>(
             ]
             .spacing(5),
         );
+
+        let menu_key_row = column![
+            text(s.drawer_menu_key_label).size(11).color(rt.text_muted),
+            row![
+                mode_pill("Home", fg_cfg.menu_key.eq_ignore_ascii_case("Home"), Message::DrawerSetMenuKey("Home".into())),
+                mode_pill("Insert", fg_cfg.menu_key.eq_ignore_ascii_case("Insert"), Message::DrawerSetMenuKey("Insert".into())),
+                mode_pill("End", fg_cfg.menu_key.eq_ignore_ascii_case("End"), Message::DrawerSetMenuKey("End".into())),
+                mode_pill("F9", fg_cfg.menu_key.eq_ignore_ascii_case("F9"), Message::DrawerSetMenuKey("F9".into())),
+                mode_pill("F10", fg_cfg.menu_key.eq_ignore_ascii_case("F10"), Message::DrawerSetMenuKey("F10".into())),
+                mode_pill("F11", fg_cfg.menu_key.eq_ignore_ascii_case("F11"), Message::DrawerSetMenuKey("F11".into())),
+            ]
+            .spacing(5),
+        ]
+        .spacing(5);
+
+        let fps_key_row = column![
+            text(s.drawer_fps_key_label).size(11).color(rt.text_muted),
+            row![
+                mode_pill("PageUp", fg_cfg.fps_counter_key.eq_ignore_ascii_case("PageUp"), Message::DrawerSetFpsCounterKey("PageUp".into())),
+                mode_pill("PageDown", fg_cfg.fps_counter_key.eq_ignore_ascii_case("PageDown"), Message::DrawerSetFpsCounterKey("PageDown".into())),
+                mode_pill("F8", fg_cfg.fps_counter_key.eq_ignore_ascii_case("F8"), Message::DrawerSetFpsCounterKey("F8".into())),
+                mode_pill("F12", fg_cfg.fps_counter_key.eq_ignore_ascii_case("F12"), Message::DrawerSetFpsCounterKey("F12".into())),
+                mode_pill("Off", fg_cfg.fps_counter_key.eq_ignore_ascii_case("Off"), Message::DrawerSetFpsCounterKey("Off".into())),
+            ]
+            .spacing(5),
+        ]
+        .spacing(5);
+
+        cfg_col = cfg_col.push(menu_key_row).push(fps_key_row);
 
         // Collapsible Advanced .ini controls (crisp SVG chevrons, no missing Unicode glyphs)
         let adv_toggle = ripple(
@@ -1075,22 +1237,6 @@ pub fn view_game_drawer<'a>(
                 .align_y(Alignment::Center);
                 cfg_col = cfg_col.push(manual_hz_row);
             }
-
-            let base_fps_row = row![
-                text(s.drawer_base_fps_label).size(12).color(rt.text_muted),
-                horizontal_space(),
-                step_btn("-10", Message::DrawerSetTargetBaseFps(fg_cfg.target_base_fps - 10)),
-                text_input("0", &app.drawer_target_base_fps_text)
-                    .on_input(Message::DrawerSetTargetBaseFpsText)
-                    .padding([5, 8])
-                    .size(12)
-                    .width(Length::Fixed(62.0))
-                    .style(move |_, st| rt.text_input_style(st)),
-                step_btn("+10", Message::DrawerSetTargetBaseFps(fg_cfg.target_base_fps + 10)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            cfg_col = cfg_col.push(base_fps_row);
 
             let sharp_display = if sr_cfg.sharpness == "0.00" {
                 "Off"

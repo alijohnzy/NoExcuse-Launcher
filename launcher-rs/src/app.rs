@@ -320,10 +320,14 @@ pub enum Message {
     DrawerSetTearFree(bool),
     DrawerSetBlockInput(bool),
     DrawerSetOverlayTheme(String),
+    DrawerSetMenuKey(String),
+    DrawerSetFpsCounterKey(String),
     SaveDrawerConfigs(String),
     DrawerConfigsSaved(String, Option<FgConfig>, Option<SrConfig>, Result<(), String>),
     InstallSelectedForGame(String),
     UninstallSelectedForGame(String),
+    BootstrapOptiScalerAndInstall(String),
+    UninstallOptiScalerBootstrap(String),
     PickCustomFolder,
     CustomFolderPicked(Option<PathBuf>),
     CustomFolderCounted(String, usize),
@@ -1614,8 +1618,10 @@ impl LauncherApp {
                         if do_opti_fg {
                             match rel_fg.cached_path {
                                 Some(ref pdir) => {
+                                    let opti_dir = g.optiscaler_active_dir();
                                     let _ = tx.send(JobUpdate::Log(format!("--- Updating NoExcuse-FG (OptiScaler plugin) in {} ---", g.name)));
-                                    if let Err(e) = updater::install_optiscaler_plugin(&client, pdir, &target_dir, true, is_rdna4, &tx).await {
+                                    let fg_in = g.preferred_optiscaler_fg_input();
+                                    if let Err(e) = updater::install_optiscaler_plugin(&client, pdir, &opti_dir, true, is_rdna4, fg_in, &tx).await {
                                         let _ = tx.send(JobUpdate::Log(format!("[ERROR] FG OptiScaler update failed: {e}")));
                                         game_ok = false;
                                     }
@@ -1644,8 +1650,10 @@ impl LauncherApp {
                         if do_opti_sr {
                             match rel_sr.cached_path {
                                 Some(ref pdir) => {
+                                    let opti_dir = g.optiscaler_active_dir();
                                     let _ = tx.send(JobUpdate::Log(format!("--- Updating NoExcuse-SR (OptiScaler plugin) in {} ---", g.name)));
-                                    if let Err(e) = updater::install_optiscaler_plugin(&client, pdir, &target_dir, false, is_rdna4, &tx).await {
+                                    let fg_in = g.preferred_optiscaler_fg_input();
+                                    if let Err(e) = updater::install_optiscaler_plugin(&client, pdir, &opti_dir, false, is_rdna4, fg_in, &tx).await {
                                         let _ = tx.send(JobUpdate::Log(format!("[ERROR] SR OptiScaler update failed: {e}")));
                                         game_ok = false;
                                     }
@@ -1734,8 +1742,13 @@ impl LauncherApp {
                             || g.opti_fg_installed
                             || g.opti_sr_installed
                             || (!g.fg_installed && !g.sr_installed));
+                    let cfg_dir = if default_opti {
+                        g.optiscaler_active_dir()
+                    } else {
+                        PathBuf::from(&g.dll_dir)
+                    };
                     let (live_fg, live_sr) = ini_editor::load_game_configs_for_mode(
-                        &PathBuf::from(&g.dll_dir),
+                        &cfg_dir,
                         default_opti,
                     );
                     g.fg_config = live_fg.clone();
@@ -1887,9 +1900,15 @@ impl LauncherApp {
                 self.drawer_optiscaler_mode = v;
                 if let Some(ref sel_id) = self.selected_game_id {
                     if let Some(g) = self.games.iter().find(|x| &x.id == sel_id) {
+                        let use_opti = v && g.has_optiscaler;
+                        let cfg_dir = if use_opti {
+                            g.optiscaler_active_dir()
+                        } else {
+                            PathBuf::from(&g.dll_dir)
+                        };
                         let (live_fg, live_sr) = ini_editor::load_game_configs_for_mode(
-                            &PathBuf::from(&g.dll_dir),
-                            v && g.has_optiscaler,
+                            &cfg_dir,
+                            use_opti,
                         );
                         if !self.drawer_fg_dirty {
                             self.drawer_dfg_target_text = live_fg.dfg_target.to_string();
@@ -2299,6 +2318,32 @@ impl LauncherApp {
                 }
                 Task::none()
             }
+            Message::DrawerSetMenuKey(key) => {
+                let norm = ini_editor::normalize_hotkey(&key, "Home");
+                if let Some(ref mut fg) = self.drawer_fg_edit {
+                    fg.menu_key = norm.clone();
+                    self.drawer_fg_dirty = true;
+                }
+                if let Some(ref mut sr) = self.drawer_sr_edit {
+                    sr.menu_key = norm;
+                    self.drawer_sr_dirty = true;
+                }
+                self.drawer_status_msg = None;
+                Task::none()
+            }
+            Message::DrawerSetFpsCounterKey(key) => {
+                let norm = ini_editor::normalize_hotkey(&key, "PageUp");
+                if let Some(ref mut fg) = self.drawer_fg_edit {
+                    fg.fps_counter_key = norm.clone();
+                    self.drawer_fg_dirty = true;
+                }
+                if let Some(ref mut sr) = self.drawer_sr_edit {
+                    sr.fps_counter_key = norm;
+                    self.drawer_sr_dirty = true;
+                }
+                self.drawer_status_msg = None;
+                Task::none()
+            }
             Message::SaveDrawerConfigs(id) => {
                 if self.drawer_saving {
                     return Task::none();
@@ -2307,7 +2352,13 @@ impl LauncherApp {
                 let Some(g) = self.games.iter().find(|x| x.id == id) else {
                     return Task::none();
                 };
-                let dll_dir = PathBuf::from(&g.dll_dir);
+                let opti_mode = g.has_optiscaler
+                    && (g.optiscaler_managed || self.drawer_optiscaler_mode);
+                let dll_dir = if opti_mode {
+                    g.optiscaler_active_dir()
+                } else {
+                    PathBuf::from(&g.dll_dir)
+                };
                 if let Some(ref mut fg) = self.drawer_fg_edit {
                     fg.dfg_target = fg.dfg_target.clamp(40, 600);
                     fg.manual_hz = fg.manual_hz.clamp(30, 600);
@@ -2317,7 +2368,6 @@ impl LauncherApp {
                     self.drawer_manual_hz_text = fg.manual_hz.to_string();
                     self.drawer_target_base_fps_text = fg.target_base_fps.to_string();
                 }
-                let opti_mode = self.drawer_optiscaler_mode && g.has_optiscaler;
                 let fg_to_save = if self.drawer_fg_edit.is_some()
                     && (g.fg_installed
                         || g.opti_fg_installed
@@ -2404,7 +2454,8 @@ impl LauncherApp {
                 };
                 let want_fg = self.drawer_want_fg;
                 let want_sr = self.drawer_want_sr;
-                let opti_mode = self.drawer_optiscaler_mode && g.has_optiscaler;
+                let opti_mode = g.has_optiscaler
+                    && (g.optiscaler_managed || self.drawer_optiscaler_mode);
                 let confirmed_dir = self.settings.game_override_str(&g.id, "confirmedDllDir");
                 if !g.can_auto_install(opti_mode, confirmed_dir.as_deref()) {
                     let s = i18n::t(self.settings.language);
@@ -2418,6 +2469,7 @@ impl LauncherApp {
                 }
                 let legacy_monolithic = self.drawer_legacy_monolithic;
                 let is_rdna4 = self.gpu_info.is_rdna4;
+                self.drawer_optiscaler_mode = true;
                 let mut rel_fg = self.rel_fg.clone();
                 let mut rel_sr = self.rel_sr.clone();
                 let pkg_dir = self.paths.packages_dir.clone();
@@ -2434,7 +2486,12 @@ impl LauncherApp {
                 let include_pre = self.settings.include_prereleases;
                 tokio::spawn(async move {
                     let client = updater::build_http_client();
-                    let target_dir = PathBuf::from(&g.dll_dir);
+                    let dll_dir = PathBuf::from(&g.dll_dir);
+                    let target_dir = if opti_mode {
+                        g.optiscaler_active_dir()
+                    } else {
+                        dll_dir.clone()
+                    };
 
                     // Prevent double-proxy / hook crashes when switching a game with existing Standalone
                     // NoExcuse proxies over to OptiScaler Plugin mode!
@@ -2444,7 +2501,7 @@ impl LauncherApp {
                                 .into(),
                         ));
                         if let Err(e) = updater::uninstall_standalone_direct(
-                            &target_dir,
+                            &dll_dir,
                             g.fg_installed,
                             g.sr_installed,
                             &tx,
@@ -2486,8 +2543,9 @@ impl LauncherApp {
                                         format!("Installing NoExcuse-FG → {}", g.name)
                                     }),
                                 });
+                                let fg_in = g.preferred_optiscaler_fg_input();
                                 let res = if opti_mode {
-                                    updater::install_optiscaler_plugin(&client, pdir, &target_dir, true, is_rdna4, &tx).await
+                                    updater::install_optiscaler_plugin(&client, pdir, &target_dir, true, is_rdna4, fg_in, &tx).await
                                 } else {
                                     updater::run_install_script(pdir, &target_dir, false, legacy_monolithic, &tx).await
                                 };
@@ -2527,8 +2585,9 @@ impl LauncherApp {
                                         format!("Installing NoExcuse-SR → {}", g.name)
                                     }),
                                 });
+                                let fg_in = g.preferred_optiscaler_fg_input();
                                 let res = if opti_mode {
-                                    updater::install_optiscaler_plugin(&client, pdir, &target_dir, false, is_rdna4, &tx).await
+                                    updater::install_optiscaler_plugin(&client, pdir, &target_dir, false, is_rdna4, fg_in, &tx).await
                                 } else {
                                     updater::run_install_script(pdir, &target_dir, false, false, &tx).await
                                 };
@@ -2569,7 +2628,8 @@ impl LauncherApp {
                 let Some(g) = self.games.iter().find(|x| x.id == id).cloned() else {
                     return Task::none();
                 };
-                let opti_mode = self.drawer_optiscaler_mode && g.has_optiscaler;
+                let opti_mode = g.has_optiscaler
+                    && (g.optiscaler_managed || self.drawer_optiscaler_mode);
                 let want_fg = self.drawer_want_fg && if opti_mode { g.opti_fg_installed } else { g.fg_installed };
                 let want_sr = self.drawer_want_sr && if opti_mode { g.opti_sr_installed } else { g.sr_installed };
                 if !want_fg && !want_sr {
@@ -2588,7 +2648,11 @@ impl LauncherApp {
                 });
 
                 tokio::spawn(async move {
-                    let target_dir = PathBuf::from(&g.dll_dir);
+                    let target_dir = if opti_mode {
+                        g.optiscaler_active_dir()
+                    } else {
+                        PathBuf::from(&g.dll_dir)
+                    };
                     let mut errors: Vec<String> = Vec::new();
 
                     if opti_mode {
@@ -2668,6 +2732,302 @@ impl LauncherApp {
                     }
                 });
 
+                Task::none()
+            }
+            Message::BootstrapOptiScalerAndInstall(id) => {
+                if self.activity.running {
+                    return Task::none();
+                }
+                let Some(g) = self.games.iter().find(|x| x.id == id).cloned() else {
+                    return Task::none();
+                };
+                let want_fg = self.drawer_want_fg;
+                let want_sr = self.drawer_want_sr;
+                if !want_fg && !want_sr {
+                    return Task::none();
+                }
+                let confirmed_dir = self.settings.game_override_str(&g.id, "confirmedDllDir");
+                if !g.can_bootstrap_optiscaler(confirmed_dir.as_deref())
+                    && !g.can_optional_optiscaler(confirmed_dir.as_deref())
+                {
+                    let s = i18n::t(self.settings.language);
+                    self.drawer_status_msg = Some((false, s.drawer_install_locked_msg.to_string()));
+                    return Task::none();
+                }
+                if g.anti_cheat_detected
+                    && !self.settings.game_override_bool(&g.id, "antiCheatConfirmed")
+                {
+                    return Task::none();
+                }
+
+                let is_rdna4 = self.gpu_info.is_rdna4;
+                self.drawer_optiscaler_mode = true;
+                let mut rel_fg = self.rel_fg.clone();
+                let mut rel_sr = self.rel_sr.clone();
+                let pkg_dir = self.paths.packages_dir.clone();
+                let tx = self.job_tx.clone();
+                let include_pre = self.settings.include_prereleases;
+
+                let _ = tx.send(JobUpdate::Started {
+                    title: format!("Installing OptiScaler v10 + NoExcuse → {}...", g.name),
+                });
+
+                tokio::spawn(async move {
+                    let client = updater::build_http_client();
+                    let dll_dir = PathBuf::from(&g.dll_dir);
+                    let exe_dir = g.optiscaler_target_dir();
+
+                    if g.fg_installed || g.sr_installed {
+                        let _ = tx.send(JobUpdate::Log(
+                            "[INFO] Removing conflicting Standalone NoExcuse files before OptiScaler v10 bootstrap..."
+                                .into(),
+                        ));
+                        if let Err(e) = updater::uninstall_standalone_direct(
+                            &dll_dir,
+                            g.fg_installed,
+                            g.sr_installed,
+                            &tx,
+                        )
+                        .await
+                        {
+                            let _ = tx.send(JobUpdate::Log(format!(
+                                "[WARN] Conflict cleanup warning: {e}"
+                            )));
+                        }
+                    }
+
+                    let _ = tx.send(JobUpdate::Progress {
+                        progress: 5.0,
+                        title: Some("Checking latest OptiScaler v10 release...".into()),
+                    });
+                    let mut rel_opti =
+                        updater::fetch_optiscaler_v10_release(&client, &pkg_dir).await;
+                    let opti_pkg_dir = match updater::download_optiscaler_v10_package(
+                        &client,
+                        &mut rel_opti,
+                        &pkg_dir,
+                        &tx,
+                        6.0,
+                        34.0,
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                            let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                            return;
+                        }
+                    };
+
+                    let _ = tx.send(JobUpdate::Progress {
+                        progress: 44.0,
+                        title: Some(format!("Bootstrapping OptiScaler v10 → {}...", g.name)),
+                    });
+                    let proxy_name = match updater::install_optiscaler_v10_bootstrap(
+                        &opti_pkg_dir,
+                        &exe_dir,
+                        &rel_opti.latest_tag,
+                        &tx,
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                            let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                            return;
+                        }
+                    };
+
+                    if want_fg && want_sr {
+                        if let Err(e) =
+                            updater::ensure_official_sdk_cores(&client, true, true, &tx).await
+                        {
+                            let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                            let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                            return;
+                        }
+                    }
+
+                    if want_fg {
+                        if !rel_fg.is_cached {
+                            rel_fg = updater::fetch_latest_release(
+                                &client,
+                                "fg",
+                                FG_REPO,
+                                &pkg_dir,
+                                include_pre,
+                            )
+                            .await;
+                            if !rel_fg.is_cached {
+                                if let Err(e) = updater::download_and_verify_package(
+                                    &client,
+                                    &mut rel_fg,
+                                    &pkg_dir,
+                                    &tx,
+                                    50.0,
+                                    18.0,
+                                )
+                                .await
+                                {
+                                    let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                                    let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                                    return;
+                                }
+                            }
+                        }
+                        match rel_fg.cached_path {
+                            Some(ref pdir) => {
+                                let _ = tx.send(JobUpdate::Progress {
+                                    progress: 70.0,
+                                    title: Some(format!(
+                                        "Installing NoExcuse-FG (OptiScaler) → {}",
+                                        g.name
+                                    )),
+                                });
+                                let fg_in = g.preferred_optiscaler_fg_input();
+                                if let Err(e) = updater::install_optiscaler_plugin(
+                                    &client,
+                                    pdir,
+                                    &exe_dir,
+                                    true,
+                                    is_rdna4,
+                                    fg_in,
+                                    &tx,
+                                )
+                                .await
+                                {
+                                    let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                                    let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                                    return;
+                                }
+                            }
+                            None => {
+                                let msg = "NoExcuse-FG package not available in cache".to_string();
+                                let _ = tx.send(JobUpdate::Log(format!("[ERROR] {msg}")));
+                                let _ = tx.send(JobUpdate::Finished {
+                                    ok: false,
+                                    summary: msg,
+                                });
+                                return;
+                            }
+                        }
+                    }
+
+                    if want_sr {
+                        if !rel_sr.is_cached {
+                            rel_sr = updater::fetch_latest_release(
+                                &client,
+                                "sr",
+                                SR_REPO,
+                                &pkg_dir,
+                                include_pre,
+                            )
+                            .await;
+                            if !rel_sr.is_cached {
+                                if let Err(e) = updater::download_and_verify_package(
+                                    &client,
+                                    &mut rel_sr,
+                                    &pkg_dir,
+                                    &tx,
+                                    78.0,
+                                    12.0,
+                                )
+                                .await
+                                {
+                                    let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                                    let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                                    return;
+                                }
+                            }
+                        }
+                        match rel_sr.cached_path {
+                            Some(ref pdir) => {
+                                let _ = tx.send(JobUpdate::Progress {
+                                    progress: 92.0,
+                                    title: Some(format!(
+                                        "Installing NoExcuse-SR (OptiScaler) → {}",
+                                        g.name
+                                    )),
+                                });
+                                let fg_in = g.preferred_optiscaler_fg_input();
+                                if let Err(e) = updater::install_optiscaler_plugin(
+                                    &client,
+                                    pdir,
+                                    &exe_dir,
+                                    false,
+                                    is_rdna4,
+                                    fg_in,
+                                    &tx,
+                                )
+                                .await
+                                {
+                                    let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                                    let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                                    return;
+                                }
+                            }
+                            None => {
+                                let msg = "NoExcuse-SR package not available in cache".to_string();
+                                let _ = tx.send(JobUpdate::Log(format!("[ERROR] {msg}")));
+                                let _ = tx.send(JobUpdate::Finished {
+                                    ok: false,
+                                    summary: msg,
+                                });
+                                return;
+                            }
+                        }
+                    }
+
+                    let _ = tx.send(JobUpdate::Finished {
+                        ok: true,
+                        summary: format!(
+                            "OptiScaler v10 ({proxy_name}) + NoExcuse installed in {}! Press [Insert] in-game for OptiScaler menu.",
+                            g.name
+                        ),
+                    });
+                });
+
+                Task::none()
+            }
+            Message::UninstallOptiScalerBootstrap(id) => {
+                if self.activity.running {
+                    return Task::none();
+                }
+                let Some(g) = self.games.iter().find(|x| x.id == id).cloned() else {
+                    return Task::none();
+                };
+                if !g.has_optiscaler || !g.optiscaler_managed {
+                    return Task::none();
+                }
+                self.drawer_optiscaler_mode = false;
+                let tx = self.job_tx.clone();
+                let _ = tx.send(JobUpdate::Started {
+                    title: format!("Removing OptiScaler v10 from {}...", g.name),
+                });
+                tokio::spawn(async move {
+                    let target_dir = g.optiscaler_active_dir();
+                    let _ = tx.send(JobUpdate::Progress {
+                        progress: 50.0,
+                        title: Some(format!("Cleaning OptiScaler v10 files in {}...", g.name)),
+                    });
+                    match updater::uninstall_optiscaler_v10_bootstrap(&target_dir, &tx).await {
+                        Ok(()) => {
+                            let _ = tx.send(JobUpdate::Finished {
+                                ok: true,
+                                summary: format!(
+                                    "OptiScaler v10 + NoExcuse cleanly removed from {}",
+                                    g.name
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(JobUpdate::Log(format!("[ERROR] {e}")));
+                            let _ = tx.send(JobUpdate::Finished { ok: false, summary: e });
+                        }
+                    }
+                });
                 Task::none()
             }
             Message::PickCustomFolder => Task::perform(
@@ -3204,7 +3564,12 @@ impl LauncherApp {
                         let opti = g.opti_fg_installed || g.opti_sr_installed;
                         let has_fg = g.fg_installed || g.opti_fg_installed;
                         let has_sr = g.sr_installed || g.opti_sr_installed;
-                        (PathBuf::from(&g.dll_dir), opti, has_fg, has_sr)
+                        let cfg_dir = if opti {
+                            g.optiscaler_active_dir()
+                        } else {
+                            PathBuf::from(&g.dll_dir)
+                        };
+                        (cfg_dir, opti, has_fg, has_sr)
                     })
                     .collect();
                 if targets.is_empty() {

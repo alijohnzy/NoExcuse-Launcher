@@ -1,5 +1,5 @@
 param(
-    [string]$MingwBin = "C:\Users\Umut\.gemini\antigravity\scratch\toolchain\w64devkit\bin",
+    [string]$MingwBin = (Join-Path $env:USERPROFILE ".gemini\antigravity\scratch\toolchain\w64devkit\bin"),
     [switch]$LegacyCpp
 )
 

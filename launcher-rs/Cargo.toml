@@ -21,6 +21,7 @@ chrono = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+sevenz-rust = { version = "0.6", default-features = false }
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]

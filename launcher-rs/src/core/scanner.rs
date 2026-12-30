@@ -30,6 +30,10 @@ pub struct GameEntry {
     pub has_loader_dll: bool,
     #[serde(default)]
     pub has_dlssg_dll: bool,
+    #[serde(default)]
+    pub has_upscaler_input: bool,
+    #[serde(default)]
+    pub upscaler_inputs: Vec<String>,
     pub has_fg_backup: bool,
     pub has_sr_backup: bool,
     pub has_mono_backup: bool,
@@ -53,6 +57,9 @@ pub struct GameEntry {
     /// Detected OptiScaler host proxy filename (e.g. "dxgi.dll", "winmm.dll", "OptiScaler.dll")
     #[serde(default)]
     pub optiscaler_proxy_dll: String,
+    /// True when OptiScaler v10 was bootstrapped & managed by NoExcuse Launcher
+    #[serde(default)]
+    pub optiscaler_managed: bool,
     #[serde(default)]
     pub opti_fg_installed: bool,
     #[serde(default)]
@@ -99,6 +106,110 @@ impl GameEntry {
             self.has_optiscaler && self.optiscaler_status == "v10_ready"
         } else {
             matches!(self.layout.as_str(), "modular" | "monolithic" | "loader")
+        }
+    }
+
+    /// Directory where OptiScaler v10 host proxy (`dxgi.dll` / `winmm.dll` / ...) and `OptiScaler/`
+    /// should live: prefers the real game `.exe` directory (`exe_dir`), falling back to `dll_dir`.
+    pub fn optiscaler_target_dir(&self) -> PathBuf {
+        if !self.exe_path.trim().is_empty() {
+            let exe = Path::new(&self.exe_path);
+            if let Some(parent) = exe.parent() {
+                if !is_excluded_path(parent) && parent.is_dir() {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        PathBuf::from(&self.dll_dir)
+    }
+
+    /// Active OptiScaler directory for an already-installed OptiScaler instance (prefers `dll_dir`
+    /// if `OptiScaler/` lives there, otherwise `optiscaler_target_dir()`).
+    pub fn optiscaler_active_dir(&self) -> PathBuf {
+        let d = PathBuf::from(&self.dll_dir);
+        if !is_excluded_path(&d) && d.join("OptiScaler").is_dir() {
+            return d;
+        }
+        self.optiscaler_target_dir()
+    }
+
+    /// True when the game has NO native FSR 3.1+ (modular/monolithic/loader) and NO OptiScaler yet,
+    /// its target folder is confirmed, and it has a supported upscaler or FG input (DLSS, DLSS-G,
+    /// XeSS, FSR 2/3) that OptiScaler v10 can hook cleanly.
+    pub fn can_bootstrap_optiscaler(&self, confirmed_dll_dir: Option<&str>) -> bool {
+        if self.has_optiscaler || self.optiscaler_status != "none" {
+            return false;
+        }
+        if matches!(self.layout.as_str(), "modular" | "monolithic" | "loader") {
+            return false;
+        }
+        if !self.is_target_confirmed(confirmed_dll_dir) {
+            return false;
+        }
+        self.has_upscaler_input || self.has_dlssg_dll
+    }
+
+    /// True when the game already supports native FSR 3.1+ (Standalone) and has no OptiScaler yet,
+    /// allowing an optional "+ OptiScaler v10" button on the right for users who prefer OptiScaler.
+    pub fn can_optional_optiscaler(&self, confirmed_dll_dir: Option<&str>) -> bool {
+        if self.has_optiscaler || self.optiscaler_status != "none" {
+            return false;
+        }
+        if !matches!(self.layout.as_str(), "modular" | "monolithic" | "loader") {
+            return false;
+        }
+        self.is_target_confirmed(confirmed_dll_dir)
+    }
+
+    /// Preferred `[FrameGen] FGInput` value for OptiScaler v10:
+    /// - `"dlssg"` when the game ships DLSS-G / Streamline (best hudless + in-game toggle support)
+    /// - `"fsrfg"` when the game has native FSR 3.1 FG without DLSS-G
+    /// - `"upscaler"` when only an upscaler input (DLSS/XeSS/FSR2) is present
+    pub fn preferred_optiscaler_fg_input(&self) -> &'static str {
+        if self.has_dlssg_dll || self.upscaler_inputs.iter().any(|x| x == "DLSS-G") {
+            "dlssg"
+        } else if self.has_fg_dll || self.has_mono_dll || self.has_loader_dll {
+            "fsrfg"
+        } else {
+            "upscaler"
+        }
+    }
+}
+
+pub fn classify_upscaler_dll(lower_name: &str) -> Option<&'static str> {
+    match lower_name {
+        "nvngx_dlss.dll" | "nvngx_dlssd.dll" => Some("DLSS"),
+        "nvngx_dlssg.dll" | "sl.dlss_g.dll" => Some("DLSS-G"),
+        "libxess.dll" | "libxess_dx11.dll" => Some("XeSS"),
+        "amd_fidelityfx_vk.dll" => Some("FSR"),
+        _ if lower_name.ends_with(".dll") && lower_name.starts_with("ffx_fsr2") => Some("FSR 2"),
+        _ if lower_name.ends_with(".dll") && lower_name.starts_with("ffx_fsr3") => Some("FSR 3"),
+        _ => None,
+    }
+}
+
+fn detect_upscaler_inputs_in_dir(dir: &Path, out: &mut Vec<String>) {
+    if is_excluded_path(dir) || !dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let nm = e
+            .file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if let Some(tag) = classify_upscaler_dll(&nm) {
+            if !out.iter().any(|x| x == tag) {
+                out.push(tag.to_string());
+            }
         }
     }
 }
@@ -935,12 +1046,13 @@ pub fn find_dll_candidates_recursive(
             mut has_mono,
             mut has_loader,
             mut has_dlssg,
+            mut has_upscaler,
             mut has_opti_ini,
             mut has_opti_dll,
             mut has_opti_dir,
             mut has_opti_custom,
             mut has_real_exe,
-        ) = (false, false, false, false, false, false, false, false, false, false);
+        ) = (false, false, false, false, false, false, false, false, false, false, false);
 
         for e in rd.flatten() {
             let Ok(ft) = e.file_type() else {
@@ -959,10 +1071,16 @@ pub fn find_dll_candidates_recursive(
                     "amd_fidelityfx_upscaler_dx12.dll" => has_sr = true,
                     "amd_fidelityfx_dx12.dll" => has_mono = true,
                     "amd_fidelityfx_loader_dx12.dll" => has_loader = true,
-                    "nvngx_dlssg.dll" | "sl.dlss_g.dll" => has_dlssg = true,
+                    "nvngx_dlssg.dll" | "sl.dlss_g.dll" => {
+                        has_dlssg = true;
+                        has_upscaler = true;
+                    }
                     "optiscaler.ini" => has_opti_ini = true,
                     "optiscaler.dll" | "optiscaler.asi" => has_opti_dll = true,
                     _ => {
+                        if !has_upscaler && classify_upscaler_dll(&nm).is_some() {
+                            has_upscaler = true;
+                        }
                         if !has_real_exe && is_real_game_exe_name(&nm) {
                             has_real_exe = true;
                         }
@@ -1009,6 +1127,8 @@ pub fn find_dll_candidates_recursive(
             (1, "optiscaler_v09")
         } else if has_dlssg {
             (1, "dlssg_only")
+        } else if has_upscaler {
+            (1, "upscaler_input")
         } else {
             (0, "none")
         };
@@ -1053,6 +1173,7 @@ pub fn find_dll_candidates_recursive(
     (candidates, ambiguous)
 }
 
+#[cfg(test)]
 fn find_ffx_dll_dir_recursive(root: &Path, max_depth: usize) -> Option<PathBuf> {
     let (cands, _) = find_dll_candidates_recursive(root, max_depth);
     cands.into_iter().next().map(|c| PathBuf::from(c.path))
@@ -1098,10 +1219,54 @@ pub fn inspect_game(
     let has_sr_backup = exists(&p_sr_old) || exists(&p_sr_orig) || exists(&p_sr_bak);
     let has_mono_backup = exists(&p_mo_old) || exists(&p_mo_orig) || exists(&p_mo_bak);
 
-    let opti_dir = dll_dir.join("OptiScaler");
-    let opti_custom_dir = opti_dir.join("custom");
-    let (has_optiscaler, optiscaler_status, optiscaler_proxy_dll) =
+    let exe_path = find_best_game_exe(root_dir, dll_dir);
+    let exe_dir = if !exe_path.is_empty() {
+        Path::new(&exe_path)
+            .parent()
+            .filter(|p| !is_excluded_path(p) && p.is_dir())
+            .map(|p| p.to_path_buf())
+    } else {
+        None
+    };
+
+    let (mut has_optiscaler, mut optiscaler_status, mut optiscaler_proxy_dll) =
         detect_optiscaler_in_dir(dll_dir);
+    let mut opti_base_dir = dll_dir.to_path_buf();
+    if optiscaler_status == "none" {
+        if let Some(ref ed) = exe_dir {
+            if !normalize_slashes(&ed.to_string_lossy())
+                .eq_ignore_ascii_case(&normalize_slashes(&dll_dir.to_string_lossy()))
+            {
+                let (ho, os, op) = detect_optiscaler_in_dir(ed);
+                if os != "none" {
+                    has_optiscaler = ho;
+                    optiscaler_status = os;
+                    optiscaler_proxy_dll = op;
+                    opti_base_dir = ed.clone();
+                }
+            }
+        }
+    }
+    let opti_dir = opti_base_dir.join("OptiScaler");
+    let opti_custom_dir = opti_dir.join("custom");
+    let optiscaler_managed = has_optiscaler
+        && exists(&opti_dir.join(".noexcuse_optiscaler_manifest.json"));
+
+    let mut upscaler_inputs = Vec::new();
+    detect_upscaler_inputs_in_dir(dll_dir, &mut upscaler_inputs);
+    if let Some(ref ed) = exe_dir {
+        if !normalize_slashes(&ed.to_string_lossy())
+            .eq_ignore_ascii_case(&normalize_slashes(&dll_dir.to_string_lossy()))
+        {
+            detect_upscaler_inputs_in_dir(ed, &mut upscaler_inputs);
+        }
+    }
+    if has_fg_dll || has_sr_dll || has_mono_dll || has_loader_dll {
+        if !upscaler_inputs.iter().any(|x| x == "FSR 3.1") {
+            upscaler_inputs.push("FSR 3.1".to_string());
+        }
+    }
+    let has_upscaler_input = !upscaler_inputs.is_empty();
 
     let layout = if has_fg_dll || has_sr_dll {
         "modular"
@@ -1115,6 +1280,8 @@ pub fn inspect_game(
         "optiscaler_v09"
     } else if has_dlssg_dll {
         "dlssg_only"
+    } else if has_upscaler_input {
+        "upscaler_input"
     } else if is_manual {
         "manual_unready"
     } else {
@@ -1286,7 +1453,6 @@ pub fn inspect_game(
     }
     .to_string();
 
-    let exe_path = find_best_game_exe(root_dir, dll_dir);
     let (anti_cheat_detected, anti_cheat_vendors, anti_cheat_matches) =
         scan_anticheat(root_dir, dll_dir);
     let (fg_config, sr_config) = load_game_configs(dll_dir);
@@ -1333,6 +1499,8 @@ pub fn inspect_game(
         has_mono_dll,
         has_loader_dll,
         has_dlssg_dll,
+        has_upscaler_input,
+        upscaler_inputs,
         has_fg_backup,
         has_sr_backup,
         has_mono_backup,
@@ -1351,6 +1519,7 @@ pub fn inspect_game(
         has_optiscaler,
         optiscaler_status,
         optiscaler_proxy_dll,
+        optiscaler_managed,
         opti_fg_installed,
         opti_fg_version,
         opti_sr_installed,
@@ -2739,6 +2908,56 @@ mod tests {
         let (vcands, _) = find_dll_candidates_recursive(&v09_game, 8);
         assert_eq!(vcands.len(), 1);
         assert_eq!(vcands[0].layout, "optiscaler_v09");
+
+        // 5. Upscaler-input game (DLSS / XeSS / FSR2/3) is eligible for OptiScaler v10 bootstrap;
+        //    a manual game with NO upscaler/FG inputs is NOT eligible.
+        let dlss_game = tmp.join("DlssGame");
+        fs::create_dir_all(&dlss_game).unwrap();
+        fs::write(dlss_game.join("Game.exe"), b"MZ").unwrap();
+        fs::write(dlss_game.join("nvngx_dlss.dll"), b"MZ").unwrap();
+        fs::write(dlss_game.join("libxess.dll"), b"MZ").unwrap();
+        let (ucands, uambig) = find_dll_candidates_recursive(&dlss_game, 8);
+        assert_eq!(ucands.len(), 1);
+        assert_eq!(ucands[0].layout, "upscaler_input");
+        let uentry = inspect_game(
+            "id3".into(),
+            "DlssGame".into(),
+            "Steam".into(),
+            &dlss_game,
+            &dlss_game,
+            String::new(),
+            &tmp,
+            &[],
+            ucands,
+            uambig,
+            false,
+        );
+        assert!(uentry.has_upscaler_input);
+        assert!(uentry.upscaler_inputs.contains(&"DLSS".to_string()));
+        assert!(uentry.upscaler_inputs.contains(&"XeSS".to_string()));
+        assert!(uentry.can_bootstrap_optiscaler(None));
+
+        // Native FSR 3.1 game (e.g. loader/modular/monolithic) uses direct Standalone install, NOT OptiScaler bootstrap
+        assert!(!entry.can_bootstrap_optiscaler(Some(&d1.to_string_lossy())));
+
+        let plain_game = tmp.join("PlainGame");
+        fs::create_dir_all(&plain_game).unwrap();
+        fs::write(plain_game.join("Game.exe"), b"MZ").unwrap();
+        let pentry = inspect_game(
+            "id4".into(),
+            "PlainGame".into(),
+            "Manual".into(),
+            &plain_game,
+            &plain_game,
+            String::new(),
+            &tmp,
+            &[],
+            Vec::new(),
+            false,
+            true,
+        );
+        assert!(!pentry.has_upscaler_input);
+        assert!(!pentry.can_bootstrap_optiscaler(None));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -2,7 +2,8 @@ use crate::core::ini_editor::{
     ps_single_quote, read_ini_value, run_elevated_powershell, write_ini_values,
 };
 use crate::core::scanner::{
-    compare_semver, is_excluded_path, is_noexcuse_fg_pe, is_noexcuse_sr_pe, read_pe_version,
+    compare_semver, is_excluded_path, is_noexcuse_fg_pe, is_noexcuse_sr_pe, is_optiscaler_pe,
+    read_pe_version,
 };
 use iced::futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,11 @@ use tokio::sync::mpsc;
 pub const FG_REPO: &str = "versodv/noexcuse-fg";
 pub const SR_REPO: &str = "versodv/noexcuse-sr";
 pub const LAUNCHER_REPO: &str = "versodv/noexcuse-launcher";
+pub const OPTISCALER_REPO: &str = "optiscaler/OptiScaler";
+pub const OPTISCALER_NIGHTLY_REPO: &str = "optiscaler/OptiScaler-nightly";
+pub const OPTISCALER_PROXY_CANDIDATES: &[&str] =
+    &["dxgi.dll", "winmm.dll", "version.dll", "dbghelp.dll"];
+pub const OPTISCALER_MANIFEST_REL: &str = "OptiScaler\\.noexcuse_optiscaler_manifest.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1772,6 +1778,7 @@ pub async fn install_optiscaler_plugin(
     target_dir: &Path,
     is_fg: bool,
     is_rdna4: bool,
+    fg_input_hint: &str,
     tx: &mpsc::UnboundedSender<JobUpdate>,
 ) -> Result<(), String> {
     if is_excluded_path(target_dir) {
@@ -1841,21 +1848,40 @@ pub async fn install_optiscaler_plugin(
         )));
     }
 
-    // Safely point OptiScaler.ini provider keys to NoExcuse when currently left at default `auto`
+    // Safely configure OptiScaler.ini so Frame Gen, Provider, Limiter, and Low Latency work
+    // cleanly with NoExcuse-FG / NoExcuse-QC out of the box without Anti-Lag 2 conflicts.
     let opti_ini = target_dir.join("OptiScaler.ini");
     if opti_ini.is_file() {
-        let (sec, key, val) = if is_fg {
-            ("FSRFG", "Provider", "NoExcuse-FG")
-        } else {
-            ("Upscalers", "Dx12Upscaler", "NoExcuse-SR")
-        };
-        let cur = read_ini_value(&opti_ini, sec, key, "auto");
-        if cur.is_empty() || cur.eq_ignore_ascii_case("auto") {
-            if write_ini_values(&opti_ini, sec, &[(key, val.to_string())]).is_ok() {
-                let _ = tx.send(JobUpdate::Log(format!(
-                    "[OK] OptiScaler.ini: [{sec}] {key}={val}"
-                )));
+        let set_if_auto = |sec: &str, key: &str, val: &str, also_replace: &[&str]| {
+            let cur = read_ini_value(&opti_ini, sec, key, "auto");
+            if cur.is_empty()
+                || cur.eq_ignore_ascii_case("auto")
+                || also_replace.iter().any(|r| cur.eq_ignore_ascii_case(r))
+            {
+                if write_ini_values(&opti_ini, sec, &[(key, val.to_string())]).is_ok() {
+                    let _ = tx.send(JobUpdate::Log(format!(
+                        "[OK] OptiScaler.ini: [{sec}] {key}={val}"
+                    )));
+                }
             }
+        };
+
+        if is_fg {
+            let fg_in = match fg_input_hint {
+                "dlssg" | "fsrfg" | "upscaler" => fg_input_hint,
+                _ => "dlssg",
+            };
+            set_if_auto("FrameGen", "FGInput", fg_in, &["nofg"]);
+            set_if_auto("FrameGen", "FGOutput", "fsrfg", &["nofg"]);
+            if fg_in == "upscaler" {
+                set_if_auto("FrameGen", "Enabled", "true", &["false"]);
+            }
+            set_if_auto("FSRFG", "Provider", "NoExcuse-FG", &[]);
+            set_if_auto("FSRFG", "FramePacingTuning", "false", &["true"]);
+            set_if_auto("Framerate", "FramerateLimit", "0.0", &[]);
+            set_if_auto("fakenvapi", "LowLatencyOutput", "7", &["3"]);
+        } else {
+            set_if_auto("Upscalers", "Dx12Upscaler", "NoExcuse-SR", &[]);
         }
     }
 
@@ -2032,7 +2058,829 @@ pub async fn uninstall_optiscaler_plugin(
                 )));
             }
         }
+        if is_fg {
+            for (sec, key, vals) in [
+                ("FrameGen", "FGInput", &["dlssg", "fsrfg", "upscaler"][..]),
+                ("FrameGen", "FGOutput", &["fsrfg"][..]),
+                ("FSRFG", "FramePacingTuning", &["false"][..]),
+                ("Framerate", "FramerateLimit", &["0.0"][..]),
+                ("fakenvapi", "LowLatencyOutput", &["7"][..]),
+            ] {
+                let v = read_ini_value(&opti_ini, sec, key, "");
+                if vals.iter().any(|x| v.eq_ignore_ascii_case(x)) {
+                    if write_ini_values(&opti_ini, sec, &[(key, "auto".to_string())]).is_ok() {
+                        let _ = tx.send(JobUpdate::Log(format!(
+                            "[OK] OptiScaler.ini: reset [{sec}] {key}=auto"
+                        )));
+                    }
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptiScalerManifest {
+    pub version: String,
+    pub proxy_dll: String,
+    #[serde(default)]
+    pub created_ini: bool,
+    #[serde(default)]
+    pub created_licenses: bool,
+    #[serde(default)]
+    pub copied_entries: Vec<String>,
+}
+
+pub fn resolve_optiscaler_package_dir(tag_dir: &Path) -> Option<PathBuf> {
+    if is_excluded_path(tag_dir) || !tag_dir.is_dir() {
+        return None;
+    }
+    if tag_dir.join("OptiScaler.dll").is_file() {
+        return Some(tag_dir.to_path_buf());
+    }
+    if let Ok(rd) = fs::read_dir(tag_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && p.join("OptiScaler.dll").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_best_cached_optiscaler(pkg_root: &Path) -> Option<(String, PathBuf)> {
+    let comp_dir = pkg_root.join("optiscaler");
+    let rd = fs::read_dir(&comp_dir).ok()?;
+    let mut best: Option<(String, PathBuf)> = None;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let tag = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(resolved) = resolve_optiscaler_package_dir(&p) {
+            let replace = best
+                .as_ref()
+                .map(|(bt, _)| {
+                    let cmp = compare_semver(&tag, bt);
+                    if cmp != 0 {
+                        cmp > 0
+                    } else {
+                        tag > *bt
+                    }
+                })
+                .unwrap_or(true);
+            if replace {
+                best = Some((tag, resolved));
+            }
+        }
+    }
+    best
+}
+
+fn is_optiscaler_v10_tag_or_asset(tag: &str, asset_name: &str) -> bool {
+    if compare_semver(tag, "10.0.0-0") >= 0 {
+        return true;
+    }
+    let tl = tag.to_ascii_lowercase();
+    let al = asset_name.to_ascii_lowercase();
+    tl.contains("v10.")
+        || tl.starts_with("10.")
+        || al.contains("v10.")
+        || al.contains("_10.")
+        || al.contains("-10.")
+}
+
+fn pick_optiscaler_archive_asset(rel: &serde_json::Value) -> Option<(String, String, u64)> {
+    let assets = rel.get("assets")?.as_array()?;
+    let mut zip_fallback: Option<(String, String, u64)> = None;
+    for a in assets {
+        let nm = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let dl = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let sz = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        if nm.is_empty() || dl.is_empty() {
+            continue;
+        }
+        let nl = nm.to_ascii_lowercase();
+        if nl.ends_with(".7z") {
+            return Some((nm.to_string(), dl.to_string(), sz));
+        }
+        if nl.ends_with(".zip") && zip_fallback.is_none() {
+            zip_fallback = Some((nm.to_string(), dl.to_string(), sz));
+        }
+    }
+    zip_fallback
+}
+
+async fn fetch_optiscaler_repo_v10(
+    client: &reqwest::Client,
+    repo: &str,
+    cache_key: &str,
+    pkg_root: &Path,
+    require_v10_marker: bool,
+) -> Option<ReleaseInfo> {
+    let disk_cache = load_release_cache(pkg_root, cache_key, false);
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let mut req = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(ref ce) = disk_cache {
+        if !ce.etag.is_empty() {
+            req = req.header("If-None-Match", &ce.etag);
+        }
+    }
+    let resp = req.send().await.ok()?;
+    if resp.status().as_u16() == 304 {
+        if let Some(ce) = disk_cache {
+            let mut ri = ce.release;
+            ri.error = None;
+            let exact = pkg_root.join("optiscaler").join(&ri.latest_tag);
+            if let Some(resolved) = resolve_optiscaler_package_dir(&exact) {
+                ri.cached_path = Some(resolved);
+                ri.is_cached = true;
+            } else {
+                ri.cached_path = None;
+                ri.is_cached = false;
+            }
+            if !ri.zip_url.is_empty() {
+                return Some(ri);
+            }
+        }
+        return None;
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let arr = resp.json::<serde_json::Value>().await.ok()?;
+    let list = arr.as_array()?;
+
+    for item in list {
+        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = item.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        if tag.is_empty() {
+            continue;
+        }
+        let Some((asset_name, asset_url, asset_size)) = pick_optiscaler_archive_asset(item) else {
+            continue;
+        };
+        if require_v10_marker && !is_optiscaler_v10_tag_or_asset(tag, &asset_name) {
+            continue;
+        }
+        let mut ri = ReleaseInfo {
+            component: "optiscaler".to_string(),
+            repo: repo.to_string(),
+            latest_tag: tag.to_string(),
+            title: repair_mojibake(
+                item.get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(tag),
+            ),
+            published_at: item
+                .get("published_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            body: repair_mojibake(item.get("body").and_then(|v| v.as_str()).unwrap_or("")),
+            zip_name: asset_name,
+            zip_url: asset_url,
+            zip_size: asset_size,
+            is_prerelease: item
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            ..Default::default()
+        };
+        let exact = pkg_root.join("optiscaler").join(&ri.latest_tag);
+        if let Some(resolved) = resolve_optiscaler_package_dir(&exact) {
+            ri.cached_path = Some(resolved);
+            ri.is_cached = true;
+        }
+        save_release_cache(pkg_root, cache_key, false, &etag, &ri);
+        return Some(ri);
+    }
+    None
+}
+
+/// Fetches the latest OptiScaler v10+ release on demand:
+/// 1. Prefers stable v10+ from `optiscaler/OptiScaler` when published,
+/// 2. Falls back to `optiscaler/OptiScaler-nightly` v10+ builds,
+/// 3. Falls back to locally cached OptiScaler v10 package if offline / rate-limited.
+pub async fn fetch_optiscaler_v10_release(
+    client: &reqwest::Client,
+    pkg_root: &Path,
+) -> ReleaseInfo {
+    if let Some(stable_v10) = fetch_optiscaler_repo_v10(
+        client,
+        OPTISCALER_REPO,
+        "optiscaler_stable",
+        pkg_root,
+        true,
+    )
+    .await
+    {
+        return stable_v10;
+    }
+
+    if let Some(nightly_v10) = fetch_optiscaler_repo_v10(
+        client,
+        OPTISCALER_NIGHTLY_REPO,
+        "optiscaler_nightly",
+        pkg_root,
+        true,
+    )
+    .await
+    {
+        return nightly_v10;
+    }
+
+    if let Some(nightly_any) = fetch_optiscaler_repo_v10(
+        client,
+        OPTISCALER_NIGHTLY_REPO,
+        "optiscaler_nightly",
+        pkg_root,
+        false,
+    )
+    .await
+    {
+        return nightly_any;
+    }
+
+    let mut ri = ReleaseInfo {
+        component: "optiscaler".to_string(),
+        repo: OPTISCALER_NIGHTLY_REPO.to_string(),
+        ..Default::default()
+    };
+    if let Some((tag, path)) = find_best_cached_optiscaler(pkg_root) {
+        ri.latest_tag = tag;
+        ri.cached_path = Some(path);
+        ri.is_cached = true;
+    } else {
+        ri.error = Some("Could not fetch OptiScaler v10 release from GitHub.".into());
+    }
+    ri
+}
+
+pub fn is_safe_archive_entry_path(rel_name: &str) -> bool {
+    if rel_name.is_empty() {
+        return false;
+    }
+    let p = Path::new(rel_name);
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn extract_7z_pure(archive_path: &Path, dst_dir: &Path) -> Result<(), String> {
+    if dst_dir.exists() {
+        let _ = fs::remove_dir_all(dst_dir);
+    }
+    fs::create_dir_all(dst_dir).map_err(|e| format!("Create dir failed: {e}"))?;
+
+    sevenz_rust::decompress_file_with_extract_fn(archive_path, dst_dir, |entry, reader, dest| {
+        if !is_safe_archive_entry_path(entry.name()) {
+            return Err(sevenz_rust::Error::other(format!(
+                "Blocked unsafe archive path: {}",
+                entry.name()
+            )));
+        }
+        sevenz_rust::default_entry_extract_fn(entry, reader, dest)
+    })
+    .map_err(|e| format!("7z extraction failed: {e}"))
+}
+
+pub async fn download_optiscaler_v10_package(
+    client: &reqwest::Client,
+    ri: &mut ReleaseInfo,
+    pkg_root: &Path,
+    tx: &mpsc::UnboundedSender<JobUpdate>,
+    progress_base: f32,
+    progress_span: f32,
+) -> Result<PathBuf, String> {
+    if ri.is_cached {
+        if let Some(ref p) = ri.cached_path {
+            if p.join("OptiScaler.dll").is_file() {
+                let _ = tx.send(JobUpdate::Log(format!(
+                    "[OK] Using cached OptiScaler v10 ({})",
+                    ri.latest_tag
+                )));
+                return Ok(p.clone());
+            }
+        }
+    }
+    if ri.zip_url.is_empty() || ri.latest_tag.is_empty() {
+        return Err(ri
+            .error
+            .clone()
+            .unwrap_or_else(|| "No OptiScaler v10 archive asset available.".into()));
+    }
+
+    let comp_dir = pkg_root.join("optiscaler");
+    let dst_dir = comp_dir.join(&ri.latest_tag);
+    let archive_name = if ri.zip_name.is_empty() {
+        "OptiScaler.7z".to_string()
+    } else {
+        ri.zip_name.clone()
+    };
+    let tmp_archive = comp_dir.join(&archive_name);
+    let _ = fs::create_dir_all(&comp_dir);
+
+    let _ = tx.send(JobUpdate::Log(format!(
+        "Downloading OptiScaler v10: {} ({})...",
+        archive_name, ri.latest_tag
+    )));
+    let _ = tx.send(JobUpdate::Progress {
+        progress: progress_base + progress_span * 0.08,
+        title: Some(format!("Downloading OptiScaler ({})...", ri.latest_tag)),
+    });
+
+    let resp = client
+        .get(&ri.zip_url)
+        .send()
+        .await
+        .map_err(|e| format!("OptiScaler download request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "OptiScaler download failed (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+
+    let total = resp.content_length().unwrap_or(ri.zip_size).max(1);
+    let mut out_file =
+        File::create(&tmp_archive).map_err(|e| format!("Create temp archive failed: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    let mut got: u64 = 0;
+    let mut last_pct = 0u32;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("OptiScaler stream read failed: {e}"))?;
+        out_file
+            .write_all(&bytes)
+            .map_err(|e| format!("Write OptiScaler archive failed: {e}"))?;
+        got += bytes.len() as u64;
+        let pct = ((got * 100) / total).min(100) as u32;
+        if pct >= last_pct + 5 {
+            last_pct = pct;
+            let mapped = progress_base + progress_span * (0.08 + 0.67 * (pct as f32 / 100.0));
+            let _ = tx.send(JobUpdate::Progress {
+                progress: mapped,
+                title: None,
+            });
+        }
+    }
+    drop(out_file);
+
+    let _ = tx.send(JobUpdate::Log(format!(
+        "Extracting {} to local cache...",
+        archive_name
+    )));
+    let _ = tx.send(JobUpdate::Progress {
+        progress: progress_base + progress_span * 0.85,
+        title: Some("Extracting OptiScaler v10...".into()),
+    });
+
+    let is_7z = archive_name.to_ascii_lowercase().ends_with(".7z");
+    let tmp_clone = tmp_archive.clone();
+    let dst_clone = dst_dir.clone();
+    let extract_res = tokio::task::spawn_blocking(move || {
+        if is_7z {
+            extract_7z_pure(&tmp_clone, &dst_clone)
+        } else {
+            extract_zip_pure(&tmp_clone, &dst_clone)
+        }
+    })
+    .await
+    .map_err(|e| format!("OptiScaler extract task error: {e}"))?;
+    let _ = fs::remove_file(&tmp_archive);
+    extract_res?;
+
+    let resolved = resolve_optiscaler_package_dir(&dst_dir)
+        .ok_or_else(|| "OptiScaler.dll not found inside extracted OptiScaler archive!".to_string())?;
+    ri.cached_path = Some(resolved.clone());
+    ri.is_cached = true;
+
+    let _ = tx.send(JobUpdate::Log(format!(
+        "[OK] OptiScaler v10 ready: {}",
+        ri.latest_tag
+    )));
+    let _ = tx.send(JobUpdate::Progress {
+        progress: progress_base + progress_span,
+        title: None,
+    });
+    Ok(resolved)
+}
+
+/// Selects the first conflict-free host proxy DLL filename in `target_dir`:
+/// `dxgi.dll` -> `winmm.dll` -> `version.dll` -> `dbghelp.dll`.
+/// Never overwrites a third-party DLL (e.g. ReShade, SpecialK, game DLL, or Standalone NoExcuse).
+pub fn select_optiscaler_proxy_name(target_dir: &Path) -> Result<&'static str, String> {
+    for &cand in OPTISCALER_PROXY_CANDIDATES {
+        let p = target_dir.join(cand);
+        if !p.exists() {
+            return Ok(cand);
+        }
+        if p.is_file() {
+            let vi = read_pe_version(&p);
+            if is_optiscaler_pe(&vi) {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(
+        "All supported OptiScaler proxy slots (dxgi.dll, winmm.dll, version.dll, dbghelp.dll) are occupied by third-party DLLs."
+            .into(),
+    )
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    if is_excluded_path(src) || is_excluded_path(dst) {
+        return Err("Access to this path is restricted.".into());
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
+    let rd = fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))?;
+    for entry in rd.flatten() {
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if ft.is_file() {
+            fs::copy(&sp, &dp)
+                .map_err(|e| format!("Failed to copy {} -> {}: {e}", sp.display(), dp.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn should_skip_optiscaler_root_entry(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "optiscaler.dll"
+            | "optiscaler.ini"
+            | "optiscaler"
+            | "licenses"
+            | "setup_windows.bat"
+            | "setup_linux.sh"
+            | "remove_optiscaler.bat"
+            | "remove optiscaler.bat"
+            | "streamlined_fetcher_windows.bat"
+    ) || l.ends_with(".txt")
+        || l.ends_with(".md")
+        || l.ends_with(".bat")
+        || l.ends_with(".sh")
+}
+
+/// Bootstraps OptiScaler v10 into `target_dir` (the game's `.exe` directory) using the first
+/// conflict-free proxy DLL slot (`dxgi.dll` -> `winmm.dll` -> `version.dll` -> `dbghelp.dll`),
+/// writes a manifest for clean uninstall, and ensures `OptiScaler/custom/` exists.
+pub async fn install_optiscaler_v10_bootstrap(
+    pkg_dir: &Path,
+    target_dir: &Path,
+    version_tag: &str,
+    tx: &mpsc::UnboundedSender<JobUpdate>,
+) -> Result<String, String> {
+    if is_excluded_path(target_dir) {
+        return Err("Access to this path is restricted.".into());
+    }
+    let src_dll = pkg_dir.join("OptiScaler.dll");
+    if !src_dll.is_file() {
+        return Err(format!(
+            "OptiScaler.dll not found in cached package: {}",
+            pkg_dir.display()
+        ));
+    }
+
+    let proxy_name = select_optiscaler_proxy_name(target_dir)?;
+    let dst_proxy = target_dir.join(proxy_name);
+    let src_ini = pkg_dir.join("OptiScaler.ini");
+    let dst_ini = target_dir.join("OptiScaler.ini");
+    let create_ini = src_ini.is_file() && !dst_ini.exists();
+    let src_opti_dir = pkg_dir.join("OptiScaler");
+    let dst_opti_dir = target_dir.join("OptiScaler");
+    let dst_custom_dir = dst_opti_dir.join("custom");
+    let src_licenses = pkg_dir.join("Licenses");
+    let dst_licenses = target_dir.join("Licenses");
+    let create_licenses = src_licenses.is_dir() && !dst_licenses.exists();
+
+    let mut extra_entries: Vec<(PathBuf, PathBuf, bool, String)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(pkg_dir) {
+        for e in rd.flatten() {
+            let nm = e.file_name().to_string_lossy().to_string();
+            if should_skip_optiscaler_root_entry(&nm) {
+                continue;
+            }
+            let sp = e.path();
+            let dp = target_dir.join(&nm);
+            if dp.exists() {
+                continue;
+            }
+            if let Ok(ft) = e.file_type() {
+                if ft.is_dir() || ft.is_file() {
+                    extra_entries.push((sp, dp, ft.is_dir(), nm));
+                }
+            }
+        }
+    }
+
+    let manifest = OptiScalerManifest {
+        version: version_tag.to_string(),
+        proxy_dll: proxy_name.to_string(),
+        created_ini: create_ini,
+        created_licenses: create_licenses,
+        copied_entries: extra_entries.iter().map(|(_, _, _, n)| n.clone()).collect(),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Failed to serialize OptiScaler manifest: {e}"))?;
+    let manifest_path = target_dir.join(OPTISCALER_MANIFEST_REL);
+
+    let _ = tx.send(JobUpdate::Log(format!(
+        "[INFO] Installing OptiScaler v10 ({version_tag}) -> {} as {proxy_name}...",
+        target_dir.display()
+    )));
+
+    if dir_needs_admin(target_dir) {
+        let _ = tx.send(JobUpdate::Log(
+            "[INFO] Game folder requires Administrator permission (UAC)...".into(),
+        ));
+        let tmp_manifest = std::env::temp_dir().join(format!(
+            "noexcuse_opti_manifest_{}.json",
+            std::process::id()
+        ));
+        fs::write(&tmp_manifest, &manifest_json)
+            .map_err(|e| format!("Failed to write temp manifest: {e}"))?;
+
+        let mut cmds = vec![
+            format!(
+                "Copy-Item -Force -LiteralPath {} -Destination {}",
+                ps_single_quote(&src_dll.to_string_lossy()),
+                ps_single_quote(&dst_proxy.to_string_lossy()),
+            ),
+            format!(
+                "New-Item -ItemType Directory -Force -Path {} | Out-Null",
+                ps_single_quote(&dst_custom_dir.to_string_lossy()),
+            ),
+        ];
+        if src_opti_dir.is_dir() {
+            cmds.push(format!(
+                "Copy-Item -Recurse -Force -Path {} -Destination {}",
+                ps_single_quote(&format!("{}\\*", src_opti_dir.to_string_lossy())),
+                ps_single_quote(&dst_opti_dir.to_string_lossy()),
+            ));
+        }
+        if create_ini {
+            cmds.push(format!(
+                "Copy-Item -Force -LiteralPath {} -Destination {}",
+                ps_single_quote(&src_ini.to_string_lossy()),
+                ps_single_quote(&dst_ini.to_string_lossy()),
+            ));
+        }
+        if create_licenses {
+            cmds.push(format!(
+                "Copy-Item -Recurse -Force -LiteralPath {} -Destination {}",
+                ps_single_quote(&src_licenses.to_string_lossy()),
+                ps_single_quote(&dst_licenses.to_string_lossy()),
+            ));
+        }
+        for (sp, dp, is_dir, _) in &extra_entries {
+            if *is_dir {
+                cmds.push(format!(
+                    "Copy-Item -Recurse -Force -LiteralPath {} -Destination {}",
+                    ps_single_quote(&sp.to_string_lossy()),
+                    ps_single_quote(&dp.to_string_lossy()),
+                ));
+            } else {
+                cmds.push(format!(
+                    "Copy-Item -Force -LiteralPath {} -Destination {}",
+                    ps_single_quote(&sp.to_string_lossy()),
+                    ps_single_quote(&dp.to_string_lossy()),
+                ));
+            }
+        }
+        cmds.push(format!(
+            "Copy-Item -Force -LiteralPath {} -Destination {}",
+            ps_single_quote(&tmp_manifest.to_string_lossy()),
+            ps_single_quote(&manifest_path.to_string_lossy()),
+        ));
+
+        let ps_inner = format!(
+            "$ErrorActionPreference = 'Stop'; try {{ {}; exit 0 }} catch {{ exit 1 }}",
+            cmds.join("; ")
+        );
+        let rc = tokio::task::spawn_blocking(move || run_elevated_powershell(&ps_inner))
+            .await
+            .map_err(|e| format!("UAC task failed: {e}"))??;
+        let _ = fs::remove_file(&tmp_manifest);
+        if rc != 0 {
+            return Err(format!(
+                "Elevated OptiScaler v10 install failed (exit code {rc})"
+            ));
+        }
+    } else {
+        fs::copy(&src_dll, &dst_proxy).map_err(|e| {
+            format!(
+                "Failed to copy OptiScaler.dll -> {}: {e}",
+                dst_proxy.display()
+            )
+        })?;
+        if src_opti_dir.is_dir() {
+            copy_dir_recursive(&src_opti_dir, &dst_opti_dir)?;
+        }
+        fs::create_dir_all(&dst_custom_dir)
+            .map_err(|e| format!("Failed to create OptiScaler/custom: {e}"))?;
+        if create_ini {
+            fs::copy(&src_ini, &dst_ini)
+                .map_err(|e| format!("Failed to copy OptiScaler.ini: {e}"))?;
+        }
+        if create_licenses {
+            copy_dir_recursive(&src_licenses, &dst_licenses)?;
+        }
+        for (sp, dp, is_dir, _) in &extra_entries {
+            if *is_dir {
+                copy_dir_recursive(sp, dp)?;
+            } else {
+                fs::copy(sp, dp).map_err(|e| {
+                    format!("Failed to copy {} -> {}: {e}", sp.display(), dp.display())
+                })?;
+            }
+        }
+        fs::write(&manifest_path, &manifest_json)
+            .map_err(|e| format!("Failed to write OptiScaler manifest: {e}"))?;
+    }
+
+    let _ = tx.send(JobUpdate::Log(format!(
+        "[OK] OptiScaler v10 installed -> {} (proxy: {proxy_name})",
+        target_dir.display()
+    )));
+    Ok(proxy_name.to_string())
+}
+
+fn is_safe_to_remove_optiscaler_proxy(proxy_path: &Path) -> bool {
+    if !proxy_path.is_file() {
+        return false;
+    }
+    let vi = read_pe_version(proxy_path);
+    if is_optiscaler_pe(&vi) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        if let Ok(bytes) = fs::read(proxy_path) {
+            if bytes.starts_with(b"OPTISCALER_MOCK_DLL") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Cleanly removes a Launcher-managed OptiScaler v10 installation (including NoExcuse plugins
+/// under `OptiScaler/custom/`, verified OptiScaler host proxy DLL, and manifest-recorded files).
+pub async fn uninstall_optiscaler_v10_bootstrap(
+    target_dir: &Path,
+    tx: &mpsc::UnboundedSender<JobUpdate>,
+) -> Result<(), String> {
+    if is_excluded_path(target_dir) {
+        return Err("Access to this path is restricted.".into());
+    }
+    let manifest_path = target_dir.join(OPTISCALER_MANIFEST_REL);
+    let raw = fs::read_to_string(&manifest_path).map_err(|_| {
+        "OptiScaler in this folder was not installed by NoExcuse Launcher (manifest missing)."
+            .to_string()
+    })?;
+    let manifest: OptiScalerManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid OptiScaler manifest: {e}"))?;
+
+    let mut files_to_remove: Vec<PathBuf> = Vec::new();
+    let mut dirs_to_remove: Vec<PathBuf> = Vec::new();
+
+    if !manifest.proxy_dll.is_empty() {
+        let proxy_path = target_dir.join(&manifest.proxy_dll);
+        if proxy_path.is_file() {
+            if is_safe_to_remove_optiscaler_proxy(&proxy_path) {
+                files_to_remove.push(proxy_path);
+            } else {
+                let _ = tx.send(JobUpdate::Log(format!(
+                    "[WARN] Skipped removing {} — file is not identified as OptiScaler.dll",
+                    manifest.proxy_dll
+                )));
+            }
+        }
+    }
+
+    if manifest.created_ini {
+        let ini_p = target_dir.join("OptiScaler.ini");
+        if ini_p.is_file() {
+            files_to_remove.push(ini_p);
+        }
+    }
+    let log_p = target_dir.join("OptiScaler.log");
+    if log_p.is_file() {
+        files_to_remove.push(log_p);
+    }
+
+    for entry_name in &manifest.copied_entries {
+        if !is_safe_archive_entry_path(entry_name) {
+            continue;
+        }
+        let ep = target_dir.join(entry_name);
+        if ep.is_dir() {
+            dirs_to_remove.push(ep);
+        } else if ep.is_file() {
+            files_to_remove.push(ep);
+        }
+    }
+
+    if manifest.created_licenses {
+        let lic = target_dir.join("Licenses");
+        if lic.is_dir() {
+            dirs_to_remove.push(lic);
+        }
+    }
+
+    let opti_dir = target_dir.join("OptiScaler");
+    if opti_dir.is_dir() {
+        dirs_to_remove.push(opti_dir);
+    }
+
+    if dir_needs_admin(target_dir) {
+        let _ = tx.send(JobUpdate::Log(
+            "[INFO] Removing OptiScaler v10 requires Administrator permission (UAC)...".into(),
+        ));
+        let mut cmds = Vec::new();
+        for f in &files_to_remove {
+            cmds.push(format!(
+                "Remove-Item -Force -LiteralPath {}",
+                ps_single_quote(&f.to_string_lossy())
+            ));
+        }
+        for d in &dirs_to_remove {
+            cmds.push(format!(
+                "Remove-Item -Recurse -Force -LiteralPath {}",
+                ps_single_quote(&d.to_string_lossy())
+            ));
+        }
+        if !cmds.is_empty() {
+            let ps_inner = format!(
+                "$ErrorActionPreference = 'Stop'; try {{ {}; exit 0 }} catch {{ exit 1 }}",
+                cmds.join("; ")
+            );
+            let rc = tokio::task::spawn_blocking(move || run_elevated_powershell(&ps_inner))
+                .await
+                .map_err(|e| format!("UAC task failed: {e}"))??;
+            if rc != 0 {
+                return Err(format!(
+                    "Elevated OptiScaler v10 uninstall failed (exit code {rc})"
+                ));
+            }
+        }
+    } else {
+        for f in &files_to_remove {
+            fs::remove_file(f)
+                .map_err(|e| format!("Failed to remove {}: {e}", f.display()))?;
+        }
+        for d in &dirs_to_remove {
+            fs::remove_dir_all(d)
+                .map_err(|e| format!("Failed to remove {}: {e}", d.display()))?;
+        }
+    }
+
+    for f in &files_to_remove {
+        let _ = tx.send(JobUpdate::Log(format!("[REMOVED] {}", f.display())));
+    }
+    for d in &dirs_to_remove {
+        let _ = tx.send(JobUpdate::Log(format!("[REMOVED] {}", d.display())));
+    }
+    let _ = tx.send(JobUpdate::Log(
+        "[OK] OptiScaler v10 & NoExcuse plugins cleanly removed.".into(),
+    ));
     Ok(())
 }
 
@@ -2095,13 +2943,13 @@ mod tests {
         // Create OptiScaler.ini with auto providers to also test INI auto-sync & reset
         fs::write(
             game_dir.join("OptiScaler.ini"),
-            "[Upscalers]\r\nDx12Upscaler=auto\r\n\r\n[FSRFG]\r\nProvider=auto\r\n",
+            "[Upscalers]\r\nDx12Upscaler=auto\r\n\r\n[FrameGen]\r\nFGInput=auto\r\nFGOutput=auto\r\n\r\n[FSRFG]\r\nProvider=auto\r\nFramePacingTuning=auto\r\n\r\n[Framerate]\r\nFramerateLimit=auto\r\n\r\n[fakenvapi]\r\nLowLatencyOutput=auto\r\n",
         )
         .unwrap();
-        install_optiscaler_plugin(&client, &pkg_fg, &game_dir, true, true, &tx)
+        install_optiscaler_plugin(&client, &pkg_fg, &game_dir, true, true, "dlssg", &tx)
             .await
             .unwrap();
-        install_optiscaler_plugin(&client, &pkg_sr, &game_dir, false, true, &tx)
+        install_optiscaler_plugin(&client, &pkg_sr, &game_dir, false, true, "dlssg", &tx)
             .await
             .unwrap();
 
@@ -2112,8 +2960,28 @@ mod tests {
         assert_eq!(fs::read(&dlssg).unwrap(), b"FG_BYTES");
         assert_eq!(fs::read(&ffx_sr).unwrap(), b"SR_BYTES");
         assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "FrameGen", "FGInput", ""),
+            "dlssg"
+        );
+        assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "FrameGen", "FGOutput", ""),
+            "fsrfg"
+        );
+        assert_eq!(
             read_ini_value(&game_dir.join("OptiScaler.ini"), "FSRFG", "Provider", ""),
             "NoExcuse-FG"
+        );
+        assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "FSRFG", "FramePacingTuning", ""),
+            "false"
+        );
+        assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "Framerate", "FramerateLimit", ""),
+            "0.0"
+        );
+        assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "fakenvapi", "LowLatencyOutput", ""),
+            "7"
         );
         assert_eq!(
             read_ini_value(&game_dir.join("OptiScaler.ini"), "Upscalers", "Dx12Upscaler", ""),
@@ -2125,7 +2993,19 @@ mod tests {
         assert!(!game_dir.join("OptiScaler\\custom\\NoExcuse-FG").exists());
         assert!(!game_dir.join("OptiScaler\\custom\\NoExcuse-SR").exists());
         assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "FrameGen", "FGInput", ""),
+            "auto"
+        );
+        assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "FrameGen", "FGOutput", ""),
+            "auto"
+        );
+        assert_eq!(
             read_ini_value(&game_dir.join("OptiScaler.ini"), "FSRFG", "Provider", ""),
+            "auto"
+        );
+        assert_eq!(
+            read_ini_value(&game_dir.join("OptiScaler.ini"), "fakenvapi", "LowLatencyOutput", ""),
             "auto"
         );
         assert_eq!(
@@ -2145,5 +3025,83 @@ mod tests {
         );
         let clean = "NoExcuse-FG v1.7.0 — Smooth Adaptive FG (1.0×–6.0×)";
         assert_eq!(repair_mojibake(clean), clean);
+    }
+
+    #[test]
+    fn optiscaler_proxy_selection_respects_third_party_conflicts() {
+        let tmp = std::env::temp_dir().join(format!("noexcuse_proxy_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Empty dir -> dxgi.dll
+        assert_eq!(select_optiscaler_proxy_name(&tmp).unwrap(), "dxgi.dll");
+
+        // Third-party dxgi.dll (e.g. ReShade) -> falls back to winmm.dll
+        fs::write(tmp.join("dxgi.dll"), b"RESHADE_DLL").unwrap();
+        assert_eq!(select_optiscaler_proxy_name(&tmp).unwrap(), "winmm.dll");
+
+        // Occupy winmm.dll and version.dll -> dbghelp.dll
+        fs::write(tmp.join("winmm.dll"), b"OTHER_1").unwrap();
+        fs::write(tmp.join("version.dll"), b"OTHER_2").unwrap();
+        assert_eq!(select_optiscaler_proxy_name(&tmp).unwrap(), "dbghelp.dll");
+
+        // All 4 occupied -> Err
+        fs::write(tmp.join("dbghelp.dll"), b"OTHER_3").unwrap();
+        assert!(select_optiscaler_proxy_name(&tmp).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn archive_path_traversal_guard_blocks_unsafe_entries() {
+        assert!(is_safe_archive_entry_path("OptiScaler.dll"));
+        assert!(is_safe_archive_entry_path("OptiScaler/D3D12_Optiscaler/D3D12Core.dll"));
+        assert!(!is_safe_archive_entry_path(""));
+        assert!(!is_safe_archive_entry_path("../evil.dll"));
+        assert!(!is_safe_archive_entry_path("OptiScaler/../../evil.dll"));
+        assert!(!is_safe_archive_entry_path("/abs/evil.dll"));
+    }
+
+    #[tokio::test]
+    async fn optiscaler_v10_bootstrap_install_and_clean_uninstall_round_trip() {
+        let tmp = std::env::temp_dir().join(format!("noexcuse_boot_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pkg = tmp.join("opti_pkg");
+        let game = tmp.join("game_exe_dir");
+        fs::create_dir_all(pkg.join("OptiScaler").join("D3D12_Optiscaler")).unwrap();
+        fs::create_dir_all(pkg.join("Licenses")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+
+        fs::write(pkg.join("OptiScaler.dll"), b"OPTISCALER_MOCK_DLL_BYTES").unwrap();
+        fs::write(pkg.join("OptiScaler.ini"), b"[Upscalers]\r\nDx12Upscaler=auto\r\n").unwrap();
+        fs::write(pkg.join("setup_windows.bat"), b"@echo off\r\n").unwrap();
+        fs::write(pkg.join("OptiScaler\\D3D12_Optiscaler\\D3D12Core.dll"), b"D3D12").unwrap();
+        fs::write(pkg.join("Licenses\\LICENSE.txt"), b"MIT").unwrap();
+
+        // Pre-existing third-party dxgi.dll (e.g. ReShade) must be untouched!
+        fs::write(game.join("dxgi.dll"), b"THIRD_PARTY_RESHADE").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let chosen = install_optiscaler_v10_bootstrap(&pkg, &game, "nightly-20261229", &tx)
+            .await
+            .unwrap();
+        assert_eq!(chosen, "winmm.dll");
+        assert_eq!(fs::read(game.join("dxgi.dll")).unwrap(), b"THIRD_PARTY_RESHADE");
+        assert_eq!(fs::read(game.join("winmm.dll")).unwrap(), b"OPTISCALER_MOCK_DLL_BYTES");
+        assert!(game.join("OptiScaler.ini").is_file());
+        assert!(game.join("OptiScaler\\custom").is_dir());
+        assert!(game.join("OptiScaler\\D3D12_Optiscaler\\D3D12Core.dll").is_file());
+        assert!(game.join(OPTISCALER_MANIFEST_REL).is_file());
+        assert!(!game.join("setup_windows.bat").exists());
+
+        // Clean uninstall removes winmm.dll, OptiScaler/, OptiScaler.ini, Licenses/ — leaves dxgi.dll intact!
+        uninstall_optiscaler_v10_bootstrap(&game, &tx).await.unwrap();
+        assert_eq!(fs::read(game.join("dxgi.dll")).unwrap(), b"THIRD_PARTY_RESHADE");
+        assert!(!game.join("winmm.dll").exists());
+        assert!(!game.join("OptiScaler").exists());
+        assert!(!game.join("OptiScaler.ini").exists());
+        assert!(!game.join("Licenses").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

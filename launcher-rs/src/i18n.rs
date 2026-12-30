@@ -179,6 +179,13 @@ pub struct Strings {
     pub drawer_ambiguous_warn: &'static str,
     pub drawer_candidates_title: &'static str,
     pub drawer_candidates_hint: &'static str,
+    pub drawer_opti_bootstrap_desc: &'static str,
+    pub drawer_opti_bootstrap_btn: &'static str,
+    pub drawer_opti_inputs_label: &'static str,
+    pub drawer_opti_remove_btn: &'static str,
+    pub drawer_opti_managed_badge: &'static str,
+    pub drawer_menu_key_label: &'static str,
+    pub drawer_fps_key_label: &'static str,
 }
 
 const TR: Strings = Strings {
@@ -358,6 +365,13 @@ const TR: Strings = Strings {
     drawer_ambiguous_warn: "Yanlış klasöre kurulumu önlemek için aşağıdan oyunun kullandığı doğru hedef DLL klasörünü seçip onaylayın. Seçim yapılana kadar Kur butonu kilitlidir.",
     drawer_candidates_title: "Algılanan DLL Klasörleri",
     drawer_candidates_hint: "Farklı bir alt klasör kullanmak istersen aşağıdan değiştirebilirsin:",
+    drawer_opti_bootstrap_desc: "GitHub'dan OptiScaler v10 indirir, çakışma korumalı proxy (dxgi → winmm → version → dbghelp) ile oyun .exe klasörüne kurar ve seçili NoExcuse eklentilerini ekler.",
+    drawer_opti_bootstrap_btn: "OptiScaler v10 + NoExcuse Kur",
+    drawer_opti_inputs_label: "Algılanan Girdiler",
+    drawer_opti_remove_btn: "OptiScaler v10'u Kaldır",
+    drawer_opti_managed_badge: "Launcher yönetimli",
+    drawer_menu_key_label: "Oyun İçi Menü Tuşu (FG & SR)",
+    drawer_fps_key_label: "FPS Sayacı Tuşu (FG & SR)",
 };
 
 const EN: Strings = Strings {
@@ -537,6 +551,13 @@ const EN: Strings = Strings {
     drawer_ambiguous_warn: "To prevent installing into the wrong subfolder, pick and confirm the active DLL folder below. Install stays locked until you choose one.",
     drawer_candidates_title: "Detected DLL Folders",
     drawer_candidates_hint: "Click any candidate below to switch the target DLL folder:",
+    drawer_opti_bootstrap_desc: "Downloads OptiScaler v10 from GitHub, installs it to the game .exe folder using a conflict-free proxy (dxgi → winmm → version → dbghelp), and installs selected NoExcuse plugins.",
+    drawer_opti_bootstrap_btn: "Install OptiScaler v10 + NoExcuse",
+    drawer_opti_inputs_label: "Detected Inputs",
+    drawer_opti_remove_btn: "Remove OptiScaler v10",
+    drawer_opti_managed_badge: "Managed by Launcher",
+    drawer_menu_key_label: "Overlay Menu Hotkey (FG & SR)",
+    drawer_fps_key_label: "FPS Counter Hotkey (FG & SR)",
 };
 
 const DE: Strings = Strings {
@@ -716,6 +737,13 @@ const DE: Strings = Strings {
     drawer_ambiguous_warn: "Wähle unten den richtigen Ziel-DLL-Ordner aus, um eine Fehlinstallation zu vermeiden. Installieren bleibt bis zur Auswahl gesperrt.",
     drawer_candidates_title: "Erkannte DLL-Ordner",
     drawer_candidates_hint: "Klicke unten auf einen Ordner, um das Installationsziel zu wechseln:",
+    drawer_opti_bootstrap_desc: "Lädt OptiScaler v10 von GitHub, installiert es konfliktfrei im .exe-Ordner (dxgi → winmm → version → dbghelp) und richtet ausgewählte NoExcuse-Plugins ein.",
+    drawer_opti_bootstrap_btn: "OptiScaler v10 + NoExcuse installieren",
+    drawer_opti_inputs_label: "Erkannte Eingaben",
+    drawer_opti_remove_btn: "OptiScaler v10 entfernen",
+    drawer_opti_managed_badge: "Vom Launcher verwaltet",
+    drawer_menu_key_label: "Overlay-Menü-Taste (FG & SR)",
+    drawer_fps_key_label: "FPS-Zähler-Taste (FG & SR)",
 };
 
 const FR: Strings = Strings {
@@ -895,6 +923,13 @@ const FR: Strings = Strings {
     drawer_ambiguous_warn: "Pour éviter une installation au mauvais endroit, sélectionnez le bon dossier DLL ci-dessous afin de déverrouiller l'installation.",
     drawer_candidates_title: "Dossiers DLL détectés",
     drawer_candidates_hint: "Cliquez sur un dossier ci-dessous pour changer la cible :",
+    drawer_opti_bootstrap_desc: "Télécharge OptiScaler v10 depuis GitHub, l'installe dans le dossier .exe avec un proxy sans conflit (dxgi → winmm → version → dbghelp) et ajoute les plugins NoExcuse.",
+    drawer_opti_bootstrap_btn: "Installer OptiScaler v10 + NoExcuse",
+    drawer_opti_inputs_label: "Entrées détectées",
+    drawer_opti_remove_btn: "Supprimer OptiScaler v10",
+    drawer_opti_managed_badge: "Géré par le Launcher",
+    drawer_menu_key_label: "Touche Menu Overlay (FG & SR)",
+    drawer_fps_key_label: "Touche Compteur FPS (FG & SR)",
 };
 
 const ES: Strings = Strings {
@@ -1074,6 +1109,13 @@ const ES: Strings = Strings {
     drawer_ambiguous_warn: "Para evitar instalar en la subcarpeta incorrecta, selecciona y confirma abajo la carpeta DLL correcta.",
     drawer_candidates_title: "Carpetas DLL detectadas",
     drawer_candidates_hint: "Haz clic abajo para cambiar la carpeta DLL destino:",
+    drawer_opti_bootstrap_desc: "Descarga OptiScaler v10 desde GitHub, lo instala en la carpeta del .exe con proxy sin conflictos (dxgi → winmm → version → dbghelp) y añade los plugins NoExcuse.",
+    drawer_opti_bootstrap_btn: "Instalar OptiScaler v10 + NoExcuse",
+    drawer_opti_inputs_label: "Entradas detectadas",
+    drawer_opti_remove_btn: "Eliminar OptiScaler v10",
+    drawer_opti_managed_badge: "Gestionado por Launcher",
+    drawer_menu_key_label: "Tecla de Menú Overlay (FG & SR)",
+    drawer_fps_key_label: "Tecla de Contador FPS (FG & SR)",
 };
 
 const JA: Strings = Strings {
@@ -1253,6 +1295,13 @@ const JA: Strings = Strings {
     drawer_ambiguous_warn: "誤ったフォルダへのインストールを防ぐため、下から正しい対象DLLフォルダを選択して確定してください。",
     drawer_candidates_title: "検出されたDLLフォルダ",
     drawer_candidates_hint: "下の候補をクリックして対象DLLフォルダを切り替えられます:",
+    drawer_opti_bootstrap_desc: "GitHubからOptiScaler v10を取得し、競合回避プロキシ（dxgi → winmm → version → dbghelp）で.exeフォルダに導入してNoExcuseプラグインを設定します。",
+    drawer_opti_bootstrap_btn: "OptiScaler v10 + NoExcuse を導入",
+    drawer_opti_inputs_label: "検出された入力",
+    drawer_opti_remove_btn: "OptiScaler v10 を削除",
+    drawer_opti_managed_badge: "ランチャー管理",
+    drawer_menu_key_label: "オーバーレイメニューキー (FG & SR)",
+    drawer_fps_key_label: "FPSカウンターキー (FG & SR)",
 };
 
 const ZH: Strings = Strings {
@@ -1432,6 +1481,13 @@ const ZH: Strings = Strings {
     drawer_ambiguous_warn: "为避免安装到错误的子目录，请在下方选择并确认正确的目标 DLL 文件夹。",
     drawer_candidates_title: "检测到的 DLL 文件夹",
     drawer_candidates_hint: "点击下方候选项以切换目标 DLL 文件夹：",
+    drawer_opti_bootstrap_desc: "从 GitHub 下载 OptiScaler v10，使用防冲突代理（dxgi → winmm → version → dbghelp）安装到游戏 .exe 目录并部署所选 NoExcuse 插件。",
+    drawer_opti_bootstrap_btn: "安装 OptiScaler v10 + NoExcuse",
+    drawer_opti_inputs_label: "检测到的输入",
+    drawer_opti_remove_btn: "卸载 OptiScaler v10",
+    drawer_opti_managed_badge: "启动器托管",
+    drawer_menu_key_label: "覆盖菜单快捷键 (FG & SR)",
+    drawer_fps_key_label: "FPS 计数器快捷键 (FG & SR)",
 };
 
 const IT: Strings = Strings {
@@ -1611,6 +1667,13 @@ const IT: Strings = Strings {
     drawer_ambiguous_warn: "Per evitare installazioni nella sottocartella sbagliata, seleziona e conferma sotto la cartella DLL corretta.",
     drawer_candidates_title: "Cartelle DLL rilevate",
     drawer_candidates_hint: "Clicca una cartella sotto per cambiare la destinazione:",
+    drawer_opti_bootstrap_desc: "Scarica OptiScaler v10 da GitHub, lo installa nella cartella .exe con proxy senza conflitti (dxgi → winmm → version → dbghelp) e aggiunge i plugin NoExcuse.",
+    drawer_opti_bootstrap_btn: "Installa OptiScaler v10 + NoExcuse",
+    drawer_opti_inputs_label: "Input rilevati",
+    drawer_opti_remove_btn: "Rimuovi OptiScaler v10",
+    drawer_opti_managed_badge: "Gestito dal Launcher",
+    drawer_menu_key_label: "Tasto Menu Overlay (FG & SR)",
+    drawer_fps_key_label: "Tasto Contatore FPS (FG & SR)",
 };
 
 const RU: Strings = Strings {
@@ -1790,6 +1853,13 @@ const RU: Strings = Strings {
     drawer_ambiguous_warn: "Чтобы не установить мод не в ту папку, выберите и подтвердите нужную целевую папку DLL ниже.",
     drawer_candidates_title: "Найденные папки DLL",
     drawer_candidates_hint: "Нажмите на нужную папку ниже, чтобы сменить цель:",
+    drawer_opti_bootstrap_desc: "Загружает OptiScaler v10 с GitHub, устанавливает в папку .exe через свободный прокси (dxgi → winmm → version → dbghelp) и добавляет плагины NoExcuse.",
+    drawer_opti_bootstrap_btn: "Установить OptiScaler v10 + NoExcuse",
+    drawer_opti_inputs_label: "Обнаруженные входы",
+    drawer_opti_remove_btn: "Удалить OptiScaler v10",
+    drawer_opti_managed_badge: "Управляется лаунчером",
+    drawer_menu_key_label: "Клавиша меню оверлея (FG & SR)",
+    drawer_fps_key_label: "Клавиша счётчика FPS (FG & SR)",
 };
 
 const AR: Strings = Strings {
@@ -1969,6 +2039,13 @@ const AR: Strings = Strings {
     drawer_ambiguous_warn: "لمنع التثبيت في المجلد الخطأ، اختر وأكّد مجلد DLL الصحيح أدناه لفتح زر التثبيت.",
     drawer_candidates_title: "مجلدات DLL المكتشفة",
     drawer_candidates_hint: "انقر على أي خيار أدناه لتغيير مجلد الهدف:",
+    drawer_opti_bootstrap_desc: "يقوم بتنزيل OptiScaler v10 من GitHub وتثبيته في مجلد .exe عبر وكيل بدون تعارض (dxgi → winmm → version → dbghelp) مع إضافات NoExcuse.",
+    drawer_opti_bootstrap_btn: "تثبيت OptiScaler v10 + NoExcuse",
+    drawer_opti_inputs_label: "المدخلات المكتشفة",
+    drawer_opti_remove_btn: "إزالة OptiScaler v10",
+    drawer_opti_managed_badge: "مُدار بواسطة المشغّل",
+    drawer_menu_key_label: "مفتاح قائمة التراكب (FG & SR)",
+    drawer_fps_key_label: "مفتاح عداد FPS (FG & SR)",
 };
 
 pub fn t(lang: Language) -> &'static Strings {
