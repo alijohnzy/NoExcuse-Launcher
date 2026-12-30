@@ -259,6 +259,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub custom_folders: Vec<String>,
     #[serde(default)]
+    pub manual_games: Vec<String>,
+    #[serde(default)]
     pub window_bounds: WindowBounds,
 
     /// Preserve v1 fields (gameOverrides, defaultFgConfig, defaultSrConfig, etc.) untouched
@@ -297,6 +299,7 @@ impl Default for AppSettings {
             tray_behavior: TrayBehavior::CloseToTray,
             start_with_windows: false,
             custom_folders: Vec::new(),
+            manual_games: Vec::new(),
             window_bounds: WindowBounds::default(),
             extra: BTreeMap::new(),
         }
@@ -397,6 +400,24 @@ impl AppSettings {
                 }
             }
         }
+    }
+
+    pub fn all_confirmed_dll_dirs(&self) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        if let Some(overrides) = self.extra.get("gameOverrides").and_then(|v| v.as_object()) {
+            for (gid, gval) in overrides {
+                if let Some(dir) = gval
+                    .as_object()
+                    .and_then(|o| o.get("confirmedDllDir"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    map.insert(gid.clone(), dir.to_string());
+                }
+            }
+        }
+        map
     }
 
     pub fn export_profile(&self, path: &Path) -> Result<(), String> {
@@ -504,6 +525,24 @@ impl AppSettings {
                 }
             }
             self.custom_folders = folders;
+            recognized += 1;
+        }
+        if let Some(arr) = obj.get("manualGames").and_then(|x| x.as_array()) {
+            let mut games = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty()
+                        && !crate::core::scanner::is_excluded_path(Path::new(trimmed))
+                        && !games
+                            .iter()
+                            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+                    {
+                        games.push(trimmed.to_string());
+                    }
+                }
+            }
+            self.manual_games = games;
             recognized += 1;
         }
         for key in ["gameOverrides", "defaultFgConfig", "defaultSrConfig"] {

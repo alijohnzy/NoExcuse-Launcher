@@ -415,7 +415,12 @@ pub fn view_game_drawer<'a>(
     }
 
     // Mod Management Section (FG + SR selection & Install/Update + Uninstall)
+    let opti_mode = app.drawer_optiscaler_mode && game.has_optiscaler;
+    let confirmed_dir = app.settings.game_override_str(&game.id, "confirmedDllDir");
+    let target_confirmed = game.is_target_confirmed(confirmed_dir.as_deref());
+    let can_auto_install = game.can_auto_install(opti_mode, confirmed_dir.as_deref());
     let can_install = !job_busy
+        && can_auto_install
         && (app.drawer_want_fg || app.drawer_want_sr)
         && (!game.anti_cheat_detected || ac_confirmed);
 
@@ -440,7 +445,6 @@ pub fn view_game_drawer<'a>(
         install_btn_raw = install_btn_raw.on_press(Message::InstallSelectedForGame(game.id.clone()));
     }
 
-    let opti_mode = app.drawer_optiscaler_mode && game.has_optiscaler;
     let can_uninstall = !job_busy
         && if opti_mode {
             (app.drawer_want_fg && game.opti_fg_installed)
@@ -503,6 +507,133 @@ pub fn view_game_drawer<'a>(
                 },
                 ..Default::default()
             }),
+        );
+    }
+
+    if game.layout == "dlssg_only" || game.layout == "manual_unready" {
+        let (warn_title, warn_txt) = if game.layout == "dlssg_only" {
+            (s.drawer_dlssg_only_title, s.drawer_dlssg_only_warn)
+        } else {
+            (s.drawer_manual_unready_title, s.drawer_manual_unready_warn)
+        };
+        sections = sections.push(
+            container(
+                column![
+                    row![
+                        icons::shield(rt.warning),
+                        text(warn_title).size(12).color(rt.warning),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                    text(warn_txt)
+                        .size(11)
+                        .color(rt.text_muted)
+                        .wrapping(text::Wrapping::Word),
+                ]
+                .spacing(6),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color { a: 0.14, ..rt.warning })),
+                border: Border {
+                    color: Color { a: 0.50, ..rt.warning },
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
+    if game.dll_dir_ambiguous || game.candidate_dll_dirs.len() > 1 {
+        let needs_confirm = !target_confirmed;
+        let tint = if needs_confirm { rt.warning } else { rt.accent };
+        let mut picker_col = column![
+            row![
+                icons::shield(tint),
+                text(if needs_confirm {
+                    s.drawer_ambiguous_title
+                } else {
+                    s.drawer_candidates_title
+                })
+                .size(12)
+                .color(tint),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+            text(if needs_confirm {
+                s.drawer_ambiguous_warn
+            } else {
+                s.drawer_candidates_hint
+            })
+            .size(11)
+            .color(rt.text_muted)
+            .wrapping(text::Wrapping::Word),
+        ]
+        .spacing(6);
+
+        let root_prefix = format!("{}\\", game.root_dir.trim_end_matches('\\'));
+        for cand in &game.candidate_dll_dirs {
+            let is_selected = cand.path.eq_ignore_ascii_case(&game.dll_dir) && target_confirmed;
+            let rel = if cand
+                .path
+                .to_ascii_lowercase()
+                .starts_with(&root_prefix.to_ascii_lowercase())
+            {
+                &cand.path[root_prefix.len()..]
+            } else if cand.path.eq_ignore_ascii_case(&game.root_dir) {
+                "."
+            } else {
+                cand.path.as_str()
+            };
+            let tag = if cand.has_real_exe {
+                format!("{} • EXE", cand.layout.to_ascii_uppercase())
+            } else {
+                cand.layout.to_ascii_uppercase()
+            };
+            let gid = game.id.clone();
+            let cpath = cand.path.clone();
+            let btn = button(
+                row![
+                    text(rel)
+                        .size(11)
+                        .color(if is_selected { Color::WHITE } else { rt.text_primary }),
+                    horizontal_space(),
+                    text(tag)
+                        .size(10)
+                        .color(if is_selected { Color::WHITE } else { rt.text_muted }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(move |_, st| {
+                if is_selected {
+                    rt.primary_button(st)
+                } else {
+                    rt.secondary_button(st)
+                }
+            })
+            .on_press(Message::ConfirmGameDllDir(gid, cpath));
+
+            picker_col = picker_col.push(ripple(btn, 8.0, rt.preset.is_light));
+        }
+
+        sections = sections.push(
+            container(picker_col)
+                .padding(12)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color { a: 0.13, ..tint })),
+                    border: Border {
+                        color: Color { a: 0.50, ..tint },
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                }),
         );
     }
 

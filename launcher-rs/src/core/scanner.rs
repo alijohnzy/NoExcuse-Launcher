@@ -1,8 +1,17 @@
 use crate::core::ini_editor::{load_game_configs, FgConfig, SrConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DllDirCandidate {
+    pub path: String,
+    pub layout: String,
+    pub has_real_exe: bool,
+    pub kind_rank: u8,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,11 +23,13 @@ pub struct GameEntry {
     pub dll_dir: String,
     pub exe_path: String,
     pub steam_app_id: String,
-    pub layout: String, // "modular", "monolithic", "loader", "none"
+    pub layout: String, // "modular", "monolithic", "loader", "optiscaler", "optiscaler_v09", "dlssg_only", "manual_unready", "none"
     pub has_fg_dll: bool,
     pub has_sr_dll: bool,
     pub has_mono_dll: bool,
     pub has_loader_dll: bool,
+    #[serde(default)]
+    pub has_dlssg_dll: bool,
     pub has_fg_backup: bool,
     pub has_sr_backup: bool,
     pub has_mono_backup: bool,
@@ -50,6 +61,12 @@ pub struct GameEntry {
     pub opti_sr_installed: bool,
     #[serde(default)]
     pub opti_sr_version: String,
+    #[serde(default)]
+    pub candidate_dll_dirs: Vec<DllDirCandidate>,
+    #[serde(default)]
+    pub dll_dir_ambiguous: bool,
+    #[serde(default)]
+    pub is_manual: bool,
     pub cover_path: Option<PathBuf>,
     pub hero_path: Option<PathBuf>,
     pub fg_config: FgConfig,
@@ -59,6 +76,31 @@ pub struct GameEntry {
     pub anti_cheat_matches: Vec<String>,
     #[serde(default)]
     pub mod_integrity_issues: Vec<String>,
+}
+
+impl GameEntry {
+    /// Returns true if this game's target directory is unambiguous (or explicitly confirmed by the user)
+    /// AND its detected layout supports safe one-click installation for the chosen mode.
+    pub fn is_target_confirmed(&self, confirmed_dll_dir: Option<&str>) -> bool {
+        if !self.dll_dir_ambiguous {
+            return true;
+        }
+        match confirmed_dll_dir {
+            Some(c) if !c.trim().is_empty() => normalize_slashes(c).eq_ignore_ascii_case(&self.dll_dir),
+            _ => false,
+        }
+    }
+
+    pub fn can_auto_install(&self, opti_mode: bool, confirmed_dll_dir: Option<&str>) -> bool {
+        if !self.is_target_confirmed(confirmed_dll_dir) {
+            return false;
+        }
+        if opti_mode {
+            self.has_optiscaler && self.optiscaler_status == "v10_ready"
+        } else {
+            matches!(self.layout.as_str(), "modular" | "monolithic" | "loader")
+        }
+    }
 }
 
 /// Strict path exclusion guard: never traverse user backup/document folders.
@@ -782,100 +824,238 @@ fn is_real_game_exe_name(nm: &str) -> bool {
     true
 }
 
-fn find_ffx_dll_dir_recursive(root: &Path, max_depth: usize) -> Option<PathBuf> {
-    if is_excluded_path(root) || !root.is_dir() {
+fn is_priority_binary_subdir(leaf: &str) -> bool {
+    let l = leaf.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "binaries"
+            | "win64"
+            | "bin"
+            | "x64"
+            | "x86_64"
+            | "content"
+            | "engine"
+            | "plugins"
+            | "thirdparty"
+            | "retail"
+            | "pc"
+            | "game"
+    )
+}
+
+fn is_system_junction_name(leaf: &str) -> bool {
+    let l = leaf.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "windows"
+            | "programdata"
+            | "appdata"
+            | "users"
+            | "program files"
+            | "program files (x86)"
+            | "system32"
+            | "syswow64"
+    )
+}
+
+/// Safely resolves a directory entry (including NTFS junctions/symlinks) while enforcing
+/// strict excluded-path checks and canonical-path cycle protection.
+fn resolve_safe_subdir(
+    path: &Path,
+    is_symlink: bool,
+    visited_canonical: &mut HashSet<String>,
+) -> Option<PathBuf> {
+    if is_excluded_path(path) {
         return None;
     }
+    if is_symlink {
+        let leaf = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if is_system_junction_name(leaf) {
+            return None;
+        }
+        let Ok(canon) = fs::canonicalize(path) else {
+            return None;
+        };
+        if is_excluded_path(&canon) || !canon.is_dir() {
+            return None;
+        }
+        let key = normalize_slashes(&canon.to_string_lossy()).to_ascii_lowercase();
+        if !visited_canonical.insert(key) {
+            return None;
+        }
+        Some(path.to_path_buf())
+    } else {
+        let key = normalize_slashes(&path.to_string_lossy()).to_ascii_lowercase();
+        if !visited_canonical.insert(key) {
+            return None;
+        }
+        Some(path.to_path_buf())
+    }
+}
+
+/// Scans a game directory up to `max_depth` (prioritizing known binary/UE5 plugin subdirs)
+/// and returns all candidate DLL/OptiScaler/DLSSG directories sorted best-first, plus whether
+/// the top match is ambiguous (multiple conflicting installable directories).
+pub fn find_dll_candidates_recursive(
+    root: &Path,
+    max_depth: usize,
+) -> (Vec<DllDirCandidate>, bool) {
+    if is_excluded_path(root) || !root.is_dir() {
+        return (Vec::new(), false);
+    }
+    if let Ok(canon) = fs::canonicalize(root) {
+        if is_excluded_path(&canon) {
+            return (Vec::new(), false);
+        }
+    }
+
     let mut q = VecDeque::from([(root.to_path_buf(), 0usize)]);
-    // Score candidates so a real game binary directory (containing a game .exe) always beats
-    // stray plugin/SDK/nested subfolders without an .exe!
-    let mut best: Option<((u8, u8, usize), PathBuf)> = None;
+    let mut visited_canonical = HashSet::new();
+    visited_canonical.insert(normalize_slashes(&root.to_string_lossy()).to_ascii_lowercase());
+    if let Ok(canon) = fs::canonicalize(root) {
+        visited_canonical.insert(normalize_slashes(&canon.to_string_lossy()).to_ascii_lowercase());
+    }
+
+    let mut scored: Vec<((u8, u8, usize), DllDirCandidate)> = Vec::new();
     let mut visited = 0usize;
+    const MAX_VISITED: usize = 6000;
 
     while let Some((cur, depth)) = q.pop_front() {
-        if visited >= 2400 || is_excluded_path(&cur) {
+        if visited >= MAX_VISITED || is_excluded_path(&cur) {
             continue;
         }
         visited += 1;
         let Ok(rd) = fs::read_dir(&cur) else {
             continue;
         };
+
         let (
             mut has_fg,
             mut has_sr,
             mut has_mono,
             mut has_loader,
+            mut has_dlssg,
             mut has_opti_ini,
+            mut has_opti_dll,
             mut has_opti_dir,
             mut has_opti_custom,
             mut has_real_exe,
-        ) = (false, false, false, false, false, false, false, false);
+        ) = (false, false, false, false, false, false, false, false, false, false);
 
         for e in rd.flatten() {
             let Ok(ft) = e.file_type() else {
                 continue;
             };
-            if ft.is_symlink() {
-                continue;
-            }
             let p = e.path();
             let nm = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+
             if ft.is_file() {
                 match nm.as_str() {
                     "amd_fidelityfx_framegeneration_dx12.dll" => has_fg = true,
                     "amd_fidelityfx_upscaler_dx12.dll" => has_sr = true,
                     "amd_fidelityfx_dx12.dll" => has_mono = true,
                     "amd_fidelityfx_loader_dx12.dll" => has_loader = true,
+                    "nvngx_dlssg.dll" | "sl.dlss_g.dll" => has_dlssg = true,
                     "optiscaler.ini" => has_opti_ini = true,
+                    "optiscaler.dll" | "optiscaler.asi" => has_opti_dll = true,
                     _ => {
                         if !has_real_exe && is_real_game_exe_name(&nm) {
                             has_real_exe = true;
                         }
                     }
                 }
-            } else if ft.is_dir() {
+            } else if ft.is_dir() || (ft.is_symlink() && p.is_dir()) {
                 if nm == "optiscaler" {
                     has_opti_dir = true;
-                    if !is_excluded_path(&p.join("custom")) && p.join("custom").is_dir() {
+                    let cdir = p.join("custom");
+                    if !is_excluded_path(&cdir) && cdir.is_dir() {
                         has_opti_custom = true;
                     }
                 } else if depth < max_depth && !is_noisy_subdir(&nm) {
-                    q.push_back((p, depth + 1));
+                    if let Some(next_dir) =
+                        resolve_safe_subdir(&p, ft.is_symlink(), &mut visited_canonical)
+                    {
+                        if is_priority_binary_subdir(&nm) {
+                            q.push_front((next_dir, depth + 1));
+                        } else {
+                            q.push_back((next_dir, depth + 1));
+                        }
+                    }
                 }
             }
         }
 
-        let has_opti = has_opti_custom || (has_opti_dir && has_opti_ini);
-        let kind_rank: u8 = if has_fg || has_sr {
-            4
+        let has_opti_v10 = has_opti_custom || (has_opti_dir && (has_opti_ini || has_opti_dll));
+        let has_opti_v09 = !has_opti_v10
+            && has_opti_ini
+            && (has_opti_dll || {
+                let (_, st, _) = detect_optiscaler_in_dir(&cur);
+                st == "legacy_v09"
+            });
+
+        let (kind_rank, layout): (u8, &str) = if has_fg || has_sr {
+            (5, "modular")
         } else if has_mono {
-            3
+            (4, "monolithic")
         } else if has_loader {
-            2
-        } else if has_opti {
-            1
+            (3, "loader")
+        } else if has_opti_v10 {
+            (2, "optiscaler")
+        } else if has_opti_v09 {
+            (1, "optiscaler_v09")
+        } else if has_dlssg {
+            (1, "dlssg_only")
         } else {
-            0
+            (0, "none")
         };
 
         if kind_rank > 0 {
             let exe_rank: u8 = if has_real_exe { 1 } else { 0 };
             let depth_inv = max_depth.saturating_sub(depth);
             let score = (exe_rank, kind_rank, depth_inv);
-            if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
-                best = Some((score, cur));
-            }
-            // Fast-path exit only when we found a modular FG/SR directory alongside a real game .exe
-            if exe_rank == 1 && kind_rank == 4 {
-                break;
-            }
+            scored.push((
+                score,
+                DllDirCandidate {
+                    path: normalize_slashes(&cur.to_string_lossy()),
+                    layout: layout.to_string(),
+                    has_real_exe,
+                    kind_rank,
+                },
+            ));
         }
     }
-    best.map(|(_, p)| p)
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+
+    let candidates: Vec<DllDirCandidate> = scored.into_iter().map(|(_, c)| c).collect();
+
+    // Determine ambiguity across installable candidates (kind_rank >= 2: FSR 3.1+ or OptiScaler v10).
+    // A single installable candidate, or a single candidate sitting directly next to a real game .exe,
+    // is considered unambiguous. Multiple competing installable directories at the same exe tier
+    // (or multiple non-exe plugin directories) are flagged ambiguous so the user confirms before installing.
+    let installable: Vec<&DllDirCandidate> =
+        candidates.iter().filter(|c| c.kind_rank >= 2).collect();
+    let ambiguous = if installable.len() <= 1 {
+        false
+    } else {
+        let exe_installable_count = installable.iter().filter(|c| c.has_real_exe).count();
+        if exe_installable_count == 1 {
+            false
+        } else {
+            true
+        }
+    };
+
+    (candidates, ambiguous)
+}
+
+fn find_ffx_dll_dir_recursive(root: &Path, max_depth: usize) -> Option<PathBuf> {
+    let (cands, _) = find_dll_candidates_recursive(root, max_depth);
+    cands.into_iter().next().map(|c| PathBuf::from(c.path))
 }
 
 pub fn inspect_game(
@@ -887,6 +1067,9 @@ pub fn inspect_game(
     steam_app_id: String,
     covers_dir: &Path,
     steam_libs: &[PathBuf],
+    candidate_dll_dirs: Vec<DllDirCandidate>,
+    dll_dir_ambiguous: bool,
+    is_manual: bool,
 ) -> GameEntry {
     let p_fg = dll_dir.join("amd_fidelityfx_framegeneration_dx12.dll");
     let p_fg_old = dll_dir.join("amd_fidelityfx_framegeneration_dx12.dll.old");
@@ -901,6 +1084,8 @@ pub fn inspect_game(
     let p_mo_orig = dll_dir.join("amd_fidelityfx_dx12_orig.dll");
     let p_mo_bak = dll_dir.join("amd_fidelityfx_dx12.dll.bak");
     let p_ld = dll_dir.join("amd_fidelityfx_loader_dx12.dll");
+    let p_dlssg_1 = dll_dir.join("nvngx_dlssg.dll");
+    let p_dlssg_2 = dll_dir.join("sl.dlss_g.dll");
 
     let exists = |p: &Path| !is_excluded_path(p) && p.is_file();
 
@@ -908,6 +1093,7 @@ pub fn inspect_game(
     let has_sr_dll = exists(&p_sr);
     let has_mono_dll = exists(&p_mo);
     let has_loader_dll = exists(&p_ld);
+    let has_dlssg_dll = exists(&p_dlssg_1) || exists(&p_dlssg_2);
     let has_fg_backup = exists(&p_fg_old) || exists(&p_fg_orig) || exists(&p_fg_bak);
     let has_sr_backup = exists(&p_sr_old) || exists(&p_sr_orig) || exists(&p_sr_bak);
     let has_mono_backup = exists(&p_mo_old) || exists(&p_mo_orig) || exists(&p_mo_bak);
@@ -925,6 +1111,12 @@ pub fn inspect_game(
         "loader"
     } else if has_optiscaler {
         "optiscaler"
+    } else if optiscaler_status == "legacy_v09" {
+        "optiscaler_v09"
+    } else if has_dlssg_dll {
+        "dlssg_only"
+    } else if is_manual {
+        "manual_unready"
     } else {
         "none"
     }
@@ -1140,6 +1332,7 @@ pub fn inspect_game(
         has_sr_dll,
         has_mono_dll,
         has_loader_dll,
+        has_dlssg_dll,
         has_fg_backup,
         has_sr_backup,
         has_mono_backup,
@@ -1162,6 +1355,9 @@ pub fn inspect_game(
         opti_fg_version,
         opti_sr_installed,
         opti_sr_version,
+        candidate_dll_dirs,
+        dll_dir_ambiguous,
+        is_manual,
         cover_path,
         hero_path,
         fg_config,
@@ -1264,9 +1460,12 @@ fn resolve_local_cover_art(
     (cover, hero)
 }
 
+/// Returns `(drive_root, is_fixed)` for all fixed and removable drives (e.g. external USB SSDs).
+/// Removable drives are only scanned for known game library folders (never raw root).
 #[cfg(windows)]
-fn get_fixed_drives() -> Vec<PathBuf> {
+fn get_scannable_drives() -> Vec<(PathBuf, bool)> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+    const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     let mut buf = [0u16; 512];
     let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32 - 1, buf.as_mut_ptr()) } as usize;
@@ -1276,8 +1475,11 @@ fn get_fixed_drives() -> Vec<PathBuf> {
         let end = buf[off..len].iter().position(|&c| c == 0).unwrap_or(0) + off;
         let s = String::from_utf16_lossy(&buf[off..end]);
         let wide_z: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-        if unsafe { GetDriveTypeW(wide_z.as_ptr()) } == DRIVE_FIXED {
-            drives.push(PathBuf::from(&s));
+        let dtype = unsafe { GetDriveTypeW(wide_z.as_ptr()) };
+        if dtype == DRIVE_FIXED {
+            drives.push((PathBuf::from(&s), true));
+        } else if dtype == DRIVE_REMOVABLE {
+            drives.push((PathBuf::from(&s), false));
         }
         off = end + 1;
     }
@@ -1285,7 +1487,7 @@ fn get_fixed_drives() -> Vec<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn get_fixed_drives() -> Vec<PathBuf> {
+fn get_scannable_drives() -> Vec<(PathBuf, bool)> {
     Vec::new()
 }
 
@@ -1380,7 +1582,7 @@ pub fn get_steam_libraries() -> Vec<PathBuf> {
         }
     }
 
-    for drive in get_fixed_drives() {
+    for (drive, _) in get_scannable_drives() {
         add_cand(drive.join("Program Files (x86)\\Steam"));
         add_cand(drive.join("Program Files\\Steam"));
         add_cand(drive.join("Steam"));
@@ -1416,32 +1618,370 @@ pub fn get_steam_libraries() -> Vec<PathBuf> {
     libs
 }
 
-pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameEntry> {
+/// Determines whether a user-added folder is itself a single game directory
+/// (e.g. `D:\Games\Cyberpunk 2077` or `...\bin\x64`) rather than a multi-game
+/// library root (e.g. `D:\MyGames` containing 15 game subdirectories).
+pub fn is_single_game_dir(dir: &Path) -> bool {
+    if is_excluded_path(dir) || !dir.is_dir() {
+        return false;
+    }
+    // 1. Direct marker at depth 0 (DLL, OptiScaler, or real game .exe) -> definitely a single game dir
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut immediate_subdirs: Vec<(String, PathBuf)> = Vec::new();
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            let p = e.path();
+            let nm = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ft.is_file() {
+                if matches!(
+                    nm.as_str(),
+                    "amd_fidelityfx_framegeneration_dx12.dll"
+                        | "amd_fidelityfx_upscaler_dx12.dll"
+                        | "amd_fidelityfx_dx12.dll"
+                        | "amd_fidelityfx_loader_dx12.dll"
+                        | "nvngx_dlssg.dll"
+                        | "sl.dlss_g.dll"
+                        | "optiscaler.ini"
+                        | "optiscaler.dll"
+                        | "optiscaler.asi"
+                ) || is_real_game_exe_name(&nm)
+                {
+                    return true;
+                }
+            } else if ft.is_dir() || (ft.is_symlink() && p.is_dir()) {
+                if nm == "optiscaler" {
+                    return true;
+                }
+                if !is_excluded_path(&p) && !is_noisy_subdir(&nm) {
+                    immediate_subdirs.push((nm, p));
+                }
+            }
+        }
+
+        // 2. Inspect immediate subdirectories: if >= 2 separate subdirs contain game DLLs,
+        //    this is a library root folder (e.g. D:\MyGames), NOT a single game!
+        let mut subdirs_with_hits = 0usize;
+        let mut single_hit_name = String::new();
+        for (nm, subp) in &immediate_subdirs {
+            let (cands, _) = find_dll_candidates_recursive(subp, 7);
+            if !cands.is_empty() {
+                subdirs_with_hits += 1;
+                if subdirs_with_hits == 1 {
+                    single_hit_name = nm.clone();
+                } else {
+                    return false;
+                }
+            }
+        }
+        if subdirs_with_hits == 1 {
+            // If the sole matching child is a known game engine/binary subfolder (e.g. `bin`,
+            // `Binaries`, `Content`, `Engine`, `x64`), treat `dir` itself as the single game root.
+            // Otherwise (e.g. `D:\MyGames\Cyberpunk 2077`), treat `dir` as a library container so
+            // the game gets the proper name "Cyberpunk 2077" instead of "MyGames"!
+            return is_priority_binary_subdir(&single_hit_name);
+        }
+    }
+    false
+}
+
+/// Counts how many games are discovered inside a newly added custom folder (used for immediate UI feedback).
+pub fn count_games_in_custom_folder(folder: &Path) -> usize {
+    if is_excluded_path(folder) || !folder.is_dir() {
+        return 0;
+    }
+    if is_single_game_dir(folder) {
+        let (cands, _) = find_dll_candidates_recursive(folder, 8);
+        return usize::from(!cands.is_empty());
+    }
+    let mut count = 0usize;
+    let mut visited_canon = HashSet::new();
+    if let Ok(rd) = fs::read_dir(folder) {
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            let p = e.path();
+            if !(ft.is_dir() || (ft.is_symlink() && p.is_dir())) {
+                continue;
+            }
+            let leaf = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if is_noisy_subdir(leaf) {
+                continue;
+            }
+            let Some(safe_p) = resolve_safe_subdir(&p, ft.is_symlink(), &mut visited_canon) else {
+                continue;
+            };
+            let (cands, _) = find_dll_candidates_recursive(&safe_p, 8);
+            if !cands.is_empty() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn discover_battlenet_games(program_data: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let db = program_data.join("Battle.net").join("Agent").join("product.db");
+    let Ok(bytes) = fs::read(&db) else {
+        return found;
+    };
+    let mut seen = HashSet::new();
+    // Extract printable ASCII/UTF-8 runs that look like Windows drive paths (`X:/...` or `X:\...`)
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        if b0.is_ascii_alphabetic() && b1 == b':' && (b2 == b'/' || b2 == b'\\') {
+            let start = i;
+            let mut end = i + 3;
+            while end < bytes.len() && end - start < 260 {
+                let c = bytes[end];
+                if c < 0x20 || c == 0x7F || matches!(c, b'"' | b'*' | b'<' | b'>' | b'?' | b'|') {
+                    break;
+                }
+                end += 1;
+            }
+            if let Ok(raw) = std::str::from_utf8(&bytes[start..end]) {
+                let norm = normalize_slashes(raw.trim());
+                let lower = norm.to_ascii_lowercase();
+                if !lower.contains("battle.net")
+                    && !lower.contains("\\agent")
+                    && seen.insert(lower)
+                {
+                    let p = PathBuf::from(&norm);
+                    if !is_excluded_path(&p) && p.is_dir() {
+                        let leaf = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Battle.net Game");
+                        let pretty = clean_title_for_search(leaf);
+                        let title = if pretty.is_empty() {
+                            leaf.to_string()
+                        } else {
+                            pretty
+                        };
+                        found.push((title, p));
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+fn discover_heroic_games() -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let Some(roaming) = dirs::config_dir() else {
+        return found;
+    };
+    let heroic = roaming.join("heroic");
+    if !heroic.is_dir() {
+        return found;
+    }
+
+    // Legendary (Epic via Heroic): map of app_name -> { install_path, title }
+    let leg = heroic
+        .join("legendaryConfig")
+        .join("legendary")
+        .join("installed.json");
+    if let Ok(raw) = fs::read_to_string(&leg) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+            for (_, v) in map {
+                if let Some(p) = v.get("install_path").and_then(|x| x.as_str()) {
+                    let pb = PathBuf::from(p);
+                    if !is_excluded_path(&pb) && pb.is_dir() {
+                        let title = v
+                            .get("title")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                pb.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Heroic Game")
+                                    .to_string()
+                            });
+                        found.push((title, pb));
+                    }
+                }
+            }
+        }
+    }
+
+    // GOG & Nile (Amazon via Heroic): { installed: [ { install_path, appName, title? } ] }
+    for rel in [
+        "gog_store\\installed.json",
+        "nile_config\\nile\\installed.json",
+    ] {
+        if let Ok(raw) = fs::read_to_string(heroic.join(rel)) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let arr = val
+                    .get("installed")
+                    .and_then(|x| x.as_array())
+                    .or_else(|| val.as_array());
+                if let Some(items) = arr {
+                    for item in items {
+                        let Some(p) = item
+                            .get("install_path")
+                            .or_else(|| item.get("path"))
+                            .and_then(|x| x.as_str())
+                        else {
+                            continue;
+                        };
+                        let pb = PathBuf::from(p);
+                        if is_excluded_path(&pb) || !pb.is_dir() {
+                            continue;
+                        }
+                        let title = item
+                            .get("title")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                let leaf = pb
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Heroic Game");
+                                let pretty = clean_title_for_search(leaf);
+                                if pretty.is_empty() {
+                                    leaf.to_string()
+                                } else {
+                                    pretty
+                                }
+                            });
+                        found.push((title, pb));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn discover_playnite_games() -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let Some(roaming) = dirs::config_dir() else {
+        return found;
+    };
+    let games_dir = roaming.join("Playnite").join("library").join("games");
+    let Ok(rd) = fs::read_dir(&games_dir) else {
+        return found;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("json"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if val.get("IsInstalled").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let Some(dir) = val
+            .get("InstallDirectory")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let pb = PathBuf::from(dir);
+        if is_excluded_path(&pb) || !pb.is_dir() {
+            continue;
+        }
+        let name = val
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                pb.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Playnite Game")
+                    .to_string()
+            });
+        found.push((name, pb));
+    }
+    found
+}
+
+pub fn scan_all_games(
+    custom_folders: &[String],
+    manual_games: &[String],
+    confirmed_dll_dirs: &HashMap<String, String>,
+    covers_dir: &Path,
+) -> Vec<GameEntry> {
     let mut out = Vec::new();
     let mut seen_roots = HashSet::new();
     let mut seen_dll_dirs = HashSet::new();
     let steam_libs = get_steam_libraries();
 
-    let mut try_add_game = |name: String, source: &str, root: &Path, steam_app_id: String| {
+    let mut try_add_game = |name: String,
+                            source: &str,
+                            root: &Path,
+                            steam_app_id: String,
+                            is_manual: bool| {
         if is_excluded_path(root) || !root.is_dir() {
             return;
+        }
+        if let Ok(canon) = fs::canonicalize(root) {
+            if is_excluded_path(&canon) {
+                return;
+            }
         }
         let root_norm = normalize_slashes(&root.to_string_lossy());
         let root_key = root_norm.to_ascii_lowercase();
         if seen_roots.contains(&root_key) {
             return;
         }
-        let Some(dll_dir) = find_ffx_dll_dir_recursive(root, 5) else {
+
+        let id = fnv1a64_hex(&root_key);
+        let (candidates, ambiguous) = find_dll_candidates_recursive(root, 8);
+
+        let dll_dir: PathBuf = if let Some(confirmed) = confirmed_dll_dirs.get(&id) {
+            let cp = PathBuf::from(confirmed);
+            if !is_excluded_path(&cp) && cp.is_dir() {
+                cp
+            } else if let Some(first) = candidates.first() {
+                PathBuf::from(&first.path)
+            } else if is_manual {
+                root.to_path_buf()
+            } else {
+                return;
+            }
+        } else if let Some(first) = candidates.first() {
+            PathBuf::from(&first.path)
+        } else if is_manual {
+            root.to_path_buf()
+        } else {
             return;
         };
+
         let dll_key = normalize_slashes(&dll_dir.to_string_lossy()).to_ascii_lowercase();
-        if seen_dll_dirs.contains(&dll_key) {
+        if !is_manual && seen_dll_dirs.contains(&dll_key) {
             return;
         }
         seen_roots.insert(root_key.clone());
         seen_dll_dirs.insert(dll_key);
 
-        let id = fnv1a64_hex(&root_key);
         let entry = inspect_game(
             id,
             name,
@@ -1451,6 +1991,9 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
             steam_app_id,
             covers_dir,
             &steam_libs,
+            candidates,
+            ambiguous,
+            is_manual,
         );
         out.push(entry);
     };
@@ -1498,13 +2041,20 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
                     continue;
                 }
                 let root = steamapps.join("common").join(i_dir);
-                try_add_game(g_name, "Steam", &root, app_id);
+                try_add_game(g_name, "Steam", &root, app_id, false);
             }
         }
     }
 
-    // 2. Epic Games manifests
-    let epic_dir = PathBuf::from("C:\\ProgramData\\Epic\\EpicGamesLauncher\\Data\\Manifests");
+    // 2. Epic Games manifests (use %PROGRAMDATA% with C:\ProgramData fallback)
+    let program_data = std::env::var("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\ProgramData"));
+    let epic_dir = program_data
+        .join("Epic")
+        .join("EpicGamesLauncher")
+        .join("Data")
+        .join("Manifests");
     if let Ok(rd) = fs::read_dir(&epic_dir) {
         for e in rd.flatten() {
             let p = e.path();
@@ -1529,6 +2079,7 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
                                 "Epic",
                                 Path::new(iloc),
                                 String::new(),
+                                false,
                             );
                         }
                     }
@@ -1543,8 +2094,7 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
             .join("com.epicgames.eglv2")
             .join("installations.jsonl");
         if let Ok(raw) = fs::read_to_string(&egl2_jsonl) {
-            let mut active: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
+            let mut active: HashMap<String, String> = HashMap::new();
             for line in raw.lines() {
                 let t = line.trim();
                 if !t.starts_with('{') {
@@ -1577,6 +2127,7 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
                     "Epic",
                     &p,
                     String::new(),
+                    false,
                 );
             }
         }
@@ -1626,7 +2177,7 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
                                             pretty
                                         }
                                     });
-                                try_add_game(nm, source, &p, String::new());
+                                try_add_game(nm, source, &p, String::new(), false);
                             }
                         }
                         RegCloseKey(h_root);
@@ -1657,6 +2208,8 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
             &[
                 "SOFTWARE\\EA Games",
                 "SOFTWARE\\WOW6432Node\\EA Games",
+                "SOFTWARE\\Electronic Arts\\EA Games",
+                "SOFTWARE\\WOW6432Node\\Electronic Arts\\EA Games",
             ],
             None,
             "Install Dir",
@@ -1673,17 +2226,42 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
         );
     }
 
-    // 4. Common game roots across fixed drives + %LOCALAPPDATA% runtimes
+    // 3b. Battle.net, Heroic Games Launcher, and Playnite installed libraries
+    for (title, path) in discover_battlenet_games(&program_data) {
+        try_add_game(title, "Battle.net", &path, String::new(), false);
+    }
+    for (title, path) in discover_heroic_games() {
+        try_add_game(title, "Heroic", &path, String::new(), false);
+    }
+    for (title, path) in discover_playnite_games() {
+        try_add_game(title, "Playnite", &path, String::new(), false);
+    }
+
+    // 4. Common game roots across fixed & removable drives + %LOCALAPPDATA% runtimes
     let mut scan_roots: Vec<(PathBuf, &'static str)> = Vec::new();
     for lib in &steam_libs {
         scan_roots.push((lib.join("steamapps\\common"), "Steam"));
     }
     if let Ok(up) = std::env::var("USERPROFILE") {
-        scan_roots.push((PathBuf::from(up).join("Epic Games"), "Epic"));
+        let up_p = PathBuf::from(up);
+        scan_roots.push((up_p.join("Epic Games"), "Epic"));
+        scan_roots.push((up_p.join("Amazon Games\\Library"), "Amazon"));
     }
     if let Some(local_app) = dirs::data_local_dir() {
-        try_add_game("VODKA".into(), "Local", &local_app.join("VODKA"), String::new());
-        try_add_game("LARP".into(), "Local", &local_app.join("LARP"), String::new());
+        try_add_game(
+            "VODKA".into(),
+            "Local",
+            &local_app.join("VODKA"),
+            String::new(),
+            false,
+        );
+        try_add_game(
+            "LARP".into(),
+            "Local",
+            &local_app.join("LARP"),
+            String::new(),
+            false,
+        );
     }
 
     let sys_drive = std::env::var("SystemDrive")
@@ -1692,7 +2270,7 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
         .unwrap_or('C')
         .to_ascii_uppercase();
 
-    for drive in get_fixed_drives() {
+    for (drive, is_fixed) in get_scannable_drives() {
         // Parse Xbox .GamingRoot if present on this drive (custom Xbox Game Pass install root)
         let gr_file = drive.join(".GamingRoot");
         if let Ok(bytes) = fs::read(&gr_file) {
@@ -1718,7 +2296,12 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
         scan_roots.push((drive.join("XboxGames"), "Xbox"));
         scan_roots.push((drive.join("Epic Games"), "Epic"));
         scan_roots.push((drive.join("GOG Games"), "GOG"));
+        scan_roots.push((drive.join("EA Games"), "EA"));
         scan_roots.push((drive.join("Program Files\\EA Games"), "EA"));
+        scan_roots.push((drive.join("Battle.net"), "Battle.net"));
+        scan_roots.push((drive.join("Program Files (x86)\\Battle.net"), "Battle.net"));
+        scan_roots.push((drive.join("Amazon Games\\Library"), "Amazon"));
+        scan_roots.push((drive.join("Ubisoft"), "Ubisoft"));
         scan_roots.push((
             drive.join("Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games"),
             "Ubisoft",
@@ -1734,13 +2317,20 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
             .next()
             .unwrap_or('C')
             .to_ascii_uppercase();
-        if d_letter != sys_drive {
+        if is_fixed && d_letter != sys_drive {
             scan_roots.push((drive.clone(), "Local"));
-        } else {
-            try_add_game("VODKA".into(), "Local", &drive.join("VODKA"), String::new());
+        } else if is_fixed && d_letter == sys_drive {
+            try_add_game(
+                "VODKA".into(),
+                "Local",
+                &drive.join("VODKA"),
+                String::new(),
+                false,
+            );
         }
     }
 
+    let mut visited_root_canon = HashSet::new();
     for (sr_path, src) in scan_roots {
         if is_excluded_path(&sr_path) || !sr_path.is_dir() {
             continue;
@@ -1754,10 +2344,10 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
             let Ok(ft) = e.file_type() else {
                 continue;
             };
-            if !ft.is_dir() || ft.is_symlink() {
+            let p = e.path();
+            if !(ft.is_dir() || (ft.is_symlink() && p.is_dir())) {
                 continue;
             }
-            let p = e.path();
             if is_excluded_path(&p) {
                 continue;
             }
@@ -1768,7 +2358,8 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
                     "yedek", "belgeler", "$recycle.bin", "system volume information",
                     "steamlibrary", "program files", "program files (x86)", "programdata",
                     "windows", "users", "recovery", "perflogs", "msocache", "games",
-                    "xboxgames", "epic games", "gog games", "downloads", "desktop",
+                    "xboxgames", "epic games", "gog games", "ea games", "battle.net",
+                    "amazon games", "ubisoft", "downloads", "desktop",
                     "videos", "music", "pictures", "documents", "onedrive", "temp", "tmp",
                 ];
                 if ROOT_SKIP.contains(&ll.as_str())
@@ -1784,44 +2375,73 @@ pub fn scan_all_games(custom_folders: &[String], covers_dir: &Path) -> Vec<GameE
             if is_noisy_subdir(leaf) {
                 continue;
             }
+            let Some(safe_p) = resolve_safe_subdir(&p, ft.is_symlink(), &mut visited_root_canon)
+            else {
+                continue;
+            };
             let pretty = clean_title_for_search(leaf);
             let title = if pretty.is_empty() {
                 leaf.to_string()
             } else {
                 pretty
             };
-            try_add_game(title, src, &p, String::new());
+            try_add_game(title, src, &safe_p, String::new(), false);
         }
     }
 
-    // 5. User custom folders
+    // 5. User custom folders (properly distinguishes a single game dir vs a multi-game library root!)
     for cf in custom_folders {
         let cfp = PathBuf::from(cf);
         if is_excluded_path(&cfp) || !cfp.is_dir() {
             continue;
         }
-        if find_ffx_dll_dir_recursive(&cfp, 4).is_some() {
+        if is_single_game_dir(&cfp) {
             let leaf = cfp
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Custom Game");
-            try_add_game(leaf.to_string(), "Custom", &cfp, String::new());
+            try_add_game(leaf.to_string(), "Custom", &cfp, String::new(), false);
         } else if let Ok(rd) = fs::read_dir(&cfp) {
+            let mut visited_cf_canon = HashSet::new();
             for e in rd.flatten() {
                 let Ok(ft) = e.file_type() else {
                     continue;
                 };
-                if !ft.is_dir() || ft.is_symlink() {
+                let p = e.path();
+                if !(ft.is_dir() || (ft.is_symlink() && p.is_dir())) {
                     continue;
                 }
-                let p = e.path();
                 let leaf = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if is_excluded_path(&p) || is_noisy_subdir(leaf) {
                     continue;
                 }
-                try_add_game(leaf.to_string(), "Custom", &p, String::new());
+                let Some(safe_p) =
+                    resolve_safe_subdir(&p, ft.is_symlink(), &mut visited_cf_canon)
+                else {
+                    continue;
+                };
+                try_add_game(leaf.to_string(), "Custom", &safe_p, String::new(), false);
             }
         }
+    }
+
+    // 6. User manual games (always listed even if no compatible DLL is found yet; install stays locked)
+    for mg in manual_games {
+        let mgp = PathBuf::from(mg);
+        if is_excluded_path(&mgp) || !mgp.is_dir() {
+            continue;
+        }
+        let leaf = mgp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Manual Game");
+        let pretty = clean_title_for_search(leaf);
+        let title = if pretty.is_empty() {
+            leaf.to_string()
+        } else {
+            pretty
+        };
+        try_add_game(title, "Manual", &mgp, String::new(), true);
     }
 
     out.sort_by(|a, b| {
@@ -2002,6 +2622,123 @@ mod tests {
         assert!(!has_opti_09);
         assert_eq!(status_09, "legacy_v09");
         assert_eq!(proxy_09, "OptiScaler.dll");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn custom_folder_distinguishes_multi_game_library_from_single_game() {
+        let tmp = std::env::temp_dir().join(format!("noexcuse_cf_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Multi-game library folder containing 2 distinct games
+        let lib = tmp.join("MyGames");
+        let g1 = lib.join("Cyberpunk2077").join("bin").join("x64");
+        let g2 = lib.join("AlanWake2");
+        fs::create_dir_all(&g1).unwrap();
+        fs::create_dir_all(&g2).unwrap();
+        fs::write(g1.join("Cyberpunk2077.exe"), b"MZ").unwrap();
+        fs::write(g1.join("amd_fidelityfx_framegeneration_dx12.dll"), b"MZ").unwrap();
+        fs::write(g2.join("AlanWake2.exe"), b"MZ").unwrap();
+        fs::write(g2.join("amd_fidelityfx_dx12.dll"), b"MZ").unwrap();
+
+        assert!(!is_single_game_dir(&lib));
+        assert!(is_single_game_dir(&lib.join("Cyberpunk2077")));
+        assert!(is_single_game_dir(&g2));
+        assert_eq!(count_games_in_custom_folder(&lib), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deep_ue5_path_and_ambiguity_detection_and_dlssg_lock() {
+        let tmp = std::env::temp_dir().join(format!("noexcuse_deep_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Deep UE5 Xbox Game Pass path (depth 7)
+        let ue5_game = tmp.join("UE5Game");
+        let deep_dll = ue5_game
+            .join("Content")
+            .join("Engine")
+            .join("Plugins")
+            .join("Marketplace")
+            .join("FSR3")
+            .join("Binaries")
+            .join("ThirdParty")
+            .join("Win64");
+        fs::create_dir_all(&deep_dll).unwrap();
+        fs::write(deep_dll.join("amd_fidelityfx_framegeneration_dx12.dll"), b"MZ").unwrap();
+        let (cands, ambig) = find_dll_candidates_recursive(&ue5_game, 8);
+        assert_eq!(cands.len(), 1);
+        assert!(!ambig);
+        assert_eq!(PathBuf::from(&cands[0].path), deep_dll);
+
+        // 2. Ambiguous game: two separate directories both have real game .exe + FSR 3.1 DLL
+        let ambig_game = tmp.join("AmbigGame");
+        let d1 = ambig_game.join("bin").join("dx12");
+        let d2 = ambig_game.join("bin").join("shipping");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(d1.join("GameDX12.exe"), b"MZ").unwrap();
+        fs::write(d1.join("amd_fidelityfx_dx12.dll"), b"MZ").unwrap();
+        fs::write(d2.join("GameShipping.exe"), b"MZ").unwrap();
+        fs::write(d2.join("amd_fidelityfx_dx12.dll"), b"MZ").unwrap();
+        let (cands2, ambig2) = find_dll_candidates_recursive(&ambig_game, 8);
+        assert_eq!(cands2.len(), 2);
+        assert!(ambig2);
+
+        // Inspect ambiguous entry -> auto-install must stay LOCKED until confirmedDllDir matches
+        let entry = inspect_game(
+            "id1".into(),
+            "AmbigGame".into(),
+            "Custom".into(),
+            &ambig_game,
+            &d1,
+            String::new(),
+            &tmp,
+            &[],
+            cands2,
+            ambig2,
+            false,
+        );
+        assert!(!entry.can_auto_install(false, None));
+        assert!(entry.can_auto_install(false, Some(&d1.to_string_lossy())));
+
+        // 3. DLSSG-only game is discovered, but auto-install is LOCKED
+        let dlssg_game = tmp.join("DlssgOnly");
+        fs::create_dir_all(&dlssg_game).unwrap();
+        fs::write(dlssg_game.join("Game.exe"), b"MZ").unwrap();
+        fs::write(dlssg_game.join("nvngx_dlssg.dll"), b"MZ").unwrap();
+        let (dcands, dambig) = find_dll_candidates_recursive(&dlssg_game, 8);
+        assert_eq!(dcands.len(), 1);
+        assert_eq!(dcands[0].layout, "dlssg_only");
+        assert!(!dambig);
+        let dentry = inspect_game(
+            "id2".into(),
+            "DlssgOnly".into(),
+            "Steam".into(),
+            &dlssg_game,
+            &dlssg_game,
+            String::new(),
+            &tmp,
+            &[],
+            dcands,
+            dambig,
+            false,
+        );
+        assert_eq!(dentry.layout, "dlssg_only");
+        assert!(!dentry.can_auto_install(false, None));
+        assert!(!dentry.can_auto_install(true, None));
+
+        // 4. Legacy OptiScaler v0.9 is now discovered, but auto-install stays LOCKED
+        let v09_game = tmp.join("Opti09");
+        fs::create_dir_all(&v09_game).unwrap();
+        fs::write(v09_game.join("Game.exe"), b"MZ").unwrap();
+        fs::write(v09_game.join("OptiScaler.ini"), b"[Upscalers]\n").unwrap();
+        fs::write(v09_game.join("OptiScaler.dll"), b"MZ").unwrap();
+        let (vcands, _) = find_dll_candidates_recursive(&v09_game, 8);
+        assert_eq!(vcands.len(), 1);
+        assert_eq!(vcands[0].layout, "optiscaler_v09");
 
         let _ = fs::remove_dir_all(&tmp);
     }

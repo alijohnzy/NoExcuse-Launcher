@@ -326,7 +326,12 @@ pub enum Message {
     UninstallSelectedForGame(String),
     PickCustomFolder,
     CustomFolderPicked(Option<PathBuf>),
+    CustomFolderCounted(String, usize),
     RemoveCustomFolder(String),
+    PickManualGame,
+    ManualGamePicked(Option<PathBuf>),
+    RemoveManualGame(String),
+    ConfirmGameDllDir(String, String),
     JobEvent(JobUpdate),
     ToggleActivityLog,
     DismissActivity,
@@ -418,6 +423,7 @@ pub struct LauncherApp {
     pub pending_cache_refresh: bool,
     pub system_busy: bool,
     pub system_status_msg: Option<(bool, String)>,
+    pub folders_status_msg: Option<(bool, String)>,
 
     // Smooth 60fps animation state (0% idle CPU when settled)
     pub last_frame: Option<Instant>,
@@ -482,6 +488,8 @@ impl LauncherApp {
             updater::cached_release_info("launcher", LAUNCHER_REPO, &paths.packages_dir);
 
         let custom_folders = settings.custom_folders.clone();
+        let manual_games = settings.manual_games.clone();
+        let confirmed_dll_dirs = settings.all_confirmed_dll_dirs();
         let covers_dir = paths.covers_dir.clone();
         let pkg_dir = paths.packages_dir.clone();
         let paths_for_cache = paths.clone();
@@ -541,6 +549,7 @@ impl LauncherApp {
             pending_cache_refresh: false,
             system_busy: false,
             system_status_msg: None,
+            folders_status_msg: None,
             last_frame: None,
             last_drag_press: None,
             tab_anim: 1.0,
@@ -551,7 +560,12 @@ impl LauncherApp {
         let scan_task = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    scanner::scan_all_games(&custom_folders, &covers_dir)
+                    scanner::scan_all_games(
+                        &custom_folders,
+                        &manual_games,
+                        &confirmed_dll_dirs,
+                        &covers_dir,
+                    )
                 })
                 .await
                 .unwrap_or_default()
@@ -941,11 +955,18 @@ impl LauncherApp {
     fn spawn_rescan(&mut self) -> Task<Message> {
         self.scanning = true;
         let custom_folders = self.settings.custom_folders.clone();
+        let manual_games = self.settings.manual_games.clone();
+        let confirmed_dll_dirs = self.settings.all_confirmed_dll_dirs();
         let covers_dir = self.paths.covers_dir.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    scanner::scan_all_games(&custom_folders, &covers_dir)
+                    scanner::scan_all_games(
+                        &custom_folders,
+                        &manual_games,
+                        &confirmed_dll_dirs,
+                        &covers_dir,
+                    )
                 })
                 .await
                 .unwrap_or_default()
@@ -2384,6 +2405,17 @@ impl LauncherApp {
                 let want_fg = self.drawer_want_fg;
                 let want_sr = self.drawer_want_sr;
                 let opti_mode = self.drawer_optiscaler_mode && g.has_optiscaler;
+                let confirmed_dir = self.settings.game_override_str(&g.id, "confirmedDllDir");
+                if !g.can_auto_install(opti_mode, confirmed_dir.as_deref()) {
+                    let s = i18n::t(self.settings.language);
+                    self.drawer_status_msg = Some((false, s.drawer_install_locked_msg.to_string()));
+                    return Task::none();
+                }
+                if g.anti_cheat_detected
+                    && !self.settings.game_override_bool(&g.id, "antiCheatConfirmed")
+                {
+                    return Task::none();
+                }
                 let legacy_monolithic = self.drawer_legacy_monolithic;
                 let is_rdna4 = self.gpu_info.is_rdna4;
                 let mut rel_fg = self.rel_fg.clone();
@@ -2648,28 +2680,115 @@ impl LauncherApp {
                 Message::CustomFolderPicked,
             ),
             Message::CustomFolderPicked(Some(path)) => {
-                if !scanner::is_excluded_path(&path) {
-                    let s = scanner::normalize_slashes(&path.to_string_lossy());
-                    if !self
-                        .settings
-                        .custom_folders
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(&s))
-                    {
-                        self.settings.custom_folders.push(s);
-                        self.settings.save(&self.paths.settings_path);
-                        return self.spawn_rescan();
-                    }
+                if scanner::is_excluded_path(&path) {
+                    self.folders_status_msg = Some((false, "Access to this path is restricted.".into()));
+                    return Task::none();
+                }
+                let s = scanner::normalize_slashes(&path.to_string_lossy());
+                if !self
+                    .settings
+                    .custom_folders
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&s))
+                {
+                    self.settings.custom_folders.push(s.clone());
+                    self.settings.save(&self.paths.settings_path);
+                    let path_for_count = path.clone();
+                    let label_for_count = s;
+                    let count_task = Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                (
+                                    label_for_count,
+                                    scanner::count_games_in_custom_folder(&path_for_count),
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|_| (String::new(), 0))
+                        },
+                        |(folder, cnt)| Message::CustomFolderCounted(folder, cnt),
+                    );
+                    return Task::batch([self.spawn_rescan(), count_task]);
                 }
                 Task::none()
             }
             Message::CustomFolderPicked(None) => Task::none(),
+            Message::CustomFolderCounted(folder, count) => {
+                let tr = i18n::t(self.settings.language);
+                if count > 0 {
+                    let msg = tr
+                        .folders_scan_found_fmt
+                        .replace("{count}", &count.to_string())
+                        .replace("{folder}", &folder);
+                    self.folders_status_msg = Some((true, msg));
+                } else {
+                    let msg = tr
+                        .folders_scan_none_fmt
+                        .replace("{folder}", &folder);
+                    self.folders_status_msg = Some((false, msg));
+                }
+                Task::none()
+            }
             Message::RemoveCustomFolder(path) => {
                 self.settings
                     .custom_folders
                     .retain(|x| !x.eq_ignore_ascii_case(&path));
                 self.settings.save(&self.paths.settings_path);
+                self.folders_status_msg = None;
                 self.spawn_rescan()
+            }
+            Message::PickManualGame => Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+                        .await
+                        .ok()
+                        .flatten()
+                },
+                Message::ManualGamePicked,
+            ),
+            Message::ManualGamePicked(Some(path)) => {
+                if scanner::is_excluded_path(&path) {
+                    self.folders_status_msg = Some((false, "Access to this path is restricted.".into()));
+                    return Task::none();
+                }
+                let s = scanner::normalize_slashes(&path.to_string_lossy());
+                if !self
+                    .settings
+                    .manual_games
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&s))
+                {
+                    self.settings.manual_games.push(s.clone());
+                    self.settings.save(&self.paths.settings_path);
+                    let tr = i18n::t(self.settings.language);
+                    self.folders_status_msg = Some((
+                        true,
+                        tr.folders_manual_added_fmt.replace("{folder}", &s),
+                    ));
+                    return self.spawn_rescan();
+                }
+                Task::none()
+            }
+            Message::ManualGamePicked(None) => Task::none(),
+            Message::RemoveManualGame(path) => {
+                self.settings
+                    .manual_games
+                    .retain(|x| !x.eq_ignore_ascii_case(&path));
+                self.settings.save(&self.paths.settings_path);
+                self.folders_status_msg = None;
+                self.spawn_rescan()
+            }
+            Message::ConfirmGameDllDir(id, dll_dir) => {
+                let norm = scanner::normalize_slashes(&dll_dir);
+                if !scanner::is_excluded_path(Path::new(&norm)) && Path::new(&norm).is_dir() {
+                    self.settings
+                        .set_game_override_str(&id, "confirmedDllDir", &norm);
+                    self.settings.save(&self.paths.settings_path);
+                    let tr = i18n::t(self.settings.language);
+                    self.drawer_status_msg = Some((true, tr.drawer_target_confirmed_msg.to_string()));
+                    return self.spawn_rescan();
+                }
+                Task::none()
             }
             Message::JobEvent(ev) => match ev {
                 JobUpdate::Started { title } => {
@@ -3200,6 +3319,7 @@ impl LauncherApp {
                     self.system_status_msg = Some((false, "Access to this path is restricted.".into()));
                 } else {
                     let old_folders = self.settings.custom_folders.clone();
+                    let old_manual = self.settings.manual_games.clone();
                     match self.settings.import_profile(&path) {
                         Ok(()) => {
                             let _ = diagnostics::set_run_at_startup(self.settings.start_with_windows);
@@ -3218,7 +3338,9 @@ impl LauncherApp {
                                 true,
                                 format!("Profile imported: {}", path.display()),
                             ));
-                            if self.settings.custom_folders != old_folders {
+                            if self.settings.custom_folders != old_folders
+                                || self.settings.manual_games != old_manual
+                            {
                                 return self.spawn_rescan();
                             }
                         }
